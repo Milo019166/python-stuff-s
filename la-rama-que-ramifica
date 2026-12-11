@@ -714,6 +714,10 @@ if __name__ == "__main__":
         ensure_deps()
         load_cfg()
         apply_theme()
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QuestRunner.App")
+        except Exception:
+            pass
         root = tk.Tk()
         root.report_callback_exception = lambda *a: show_error("".join(traceback.format_exception(*a)))
         App(root)
