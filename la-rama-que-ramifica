@@ -1,0 +1,715 @@
+import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time, shutil
+import urllib.request
+from types import SimpleNamespace
+
+try:
+    import tkinter as tk
+    from tkinter import font as tkfont, ttk, messagebox
+except ImportError:
+    sys.exit("tkinter missing: re-run the Python installer -> Modify -> enable 'tcl/tk and IDLE'.")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+APPDIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner")
+CFG_PATH = os.path.join(APPDIR, "config.json")
+LOG_PATH = os.path.join(APPDIR, "error.log")
+JS_PATH = os.path.join(HERE, "quests.js")
+ICON_PATH = os.path.join(HERE, "icon.ico")
+VERSION = "1.0.0"
+UPDATE_URL = ""
+dwmapi = ctypes.windll.dwmapi
+user32 = ctypes.windll.user32
+dwmapi.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
+user32.GetParent.argtypes = [ctypes.c_void_p]
+user32.GetParent.restype = ctypes.c_void_p
+_shown = [False]
+
+
+def show_error(text):
+    try:
+        os.makedirs(APPDIR, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except Exception:
+        pass
+    if not _shown[0]:
+        _shown[0] = True
+        ctypes.windll.user32.MessageBoxW(None, text[-1400:] + "\n\nLog: " + LOG_PATH,
+                                         "Quest Runner - error", 0x10)
+
+
+websocket = None
+
+
+def ensure_deps():
+    global websocket
+    try:
+        websocket = importlib.import_module("websocket")
+    except ImportError:
+        try:
+            subprocess.call([sys.executable, "-m", "ensurepip", "--upgrade"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "websocket-client"],
+                                  creationflags=0x08000000)
+            importlib.invalidate_caches()
+            websocket = importlib.import_module("websocket")
+        except Exception as e:
+            ctypes.windll.user32.MessageBoxW(
+                None, f"Could not install websocket-client ({e}).\nRun:  pip install websocket-client",
+                "Quest Runner", 0x10)
+            sys.exit(1)
+
+
+PRESETS = {
+    "Dark": dict(bg="#202020", fg="#ffffff", accent="#5865f2"),
+    "Light": dict(bg="#f3f3f3", fg="#1a1a1a", accent="#5865f2"),
+    "Midnight": dict(bg="#0d1117", fg="#e6edf3", accent="#58a6ff"),
+    "Purple": dict(bg="#1e1b2e", fg="#ffffff", accent="#a78bfa"),
+    "Forest": dict(bg="#0f1a14", fg="#e8fff0", accent="#2ecc71"),
+}
+VARIANTS = {"Discord": "Discord", "Canary": "DiscordCanary", "PTB": "DiscordPTB"}
+CFG_DEFAULT = dict(theme="Dark", font="Segoe UI", font_size=10, port=9222, variant="Discord",
+                   topmost=False, geometry="560x600",
+                   auto_update=True, update_url=UPDATE_URL, github_token="")
+CFG = copy.deepcopy(CFG_DEFAULT)
+T = SimpleNamespace()
+
+
+def load_cfg():
+    try:
+        with open(CFG_PATH, encoding="utf-8") as f:
+            for k, v in json.load(f).items():
+                if k in CFG:
+                    CFG[k] = v
+    except Exception:
+        pass
+
+
+def save_cfg():
+    try:
+        os.makedirs(APPDIR, exist_ok=True)
+        with open(CFG_PATH, "w", encoding="utf-8") as f:
+            json.dump(CFG, f, indent=2)
+    except Exception:
+        pass
+
+
+def _rgb(c):
+    c = c.lstrip("#")
+    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def mix(a, b, t):
+    return "#%02x%02x%02x" % tuple(int(x + (y - x) * t) for x, y in zip(_rgb(a), _rgb(b)))
+
+
+def apply_theme():
+    base = PRESETS.get(CFG["theme"], PRESETS["Dark"])
+    bg, fg, ac = base["bg"], base["fg"], base["accent"]
+    T.bg, T.fg, T.accent = bg, fg, ac
+    T.bg2 = mix(bg, fg, 0.06)
+    T.foot = mix(bg, "#000000", 0.15)
+    T.entry = mix(bg, fg, 0.12)
+    T.btn = mix(bg, fg, 0.09)
+    T.btn_act = mix(bg, fg, 0.2)
+    T.dim = mix(bg, fg, 0.42)
+    T.muted = mix(bg, fg, 0.65)
+    T.dark = sum(_rgb(bg)) < 380
+    T.ok, T.err, T.warn = "#4ec97b", "#ff5555", "#ffaa33"
+
+
+SCAN_JS = r"""(() => { try {
+ let wp = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]); webpackChunkdiscord_app.pop();
+ let Q = Object.values(wp.c).find(x => x?.exports?.A?.__proto__?.getQuest).exports.A;
+ const sup = ["WATCH_VIDEO","PLAY_ON_DESKTOP","STREAM_ON_DESKTOP","PLAY_ACTIVITY","WATCH_VIDEO_ON_MOBILE"];
+ return JSON.stringify([...Q.quests.values()].filter(x => new Date(x.config.expiresAt).getTime() > Date.now() && !x.userStatus?.completedAt).map(x => {
+   const tc = x.config.taskConfig ?? x.config.taskConfigV2;
+   const t = sup.find(y => tc.tasks[y] != null) || Object.keys(tc.tasks)[0];
+   return {name: x.config.messages.questName, task: t, target: tc.tasks[t]?.target ?? 0,
+           done: Math.floor(x.userStatus?.progress?.[t]?.value ?? 0), enrolled: !!x.userStatus?.enrolledAt,
+           supported: sup.includes(t)};
+ }));
+} catch (e) { return "ERR:" + e.message } })()"""
+
+
+WATCH_JS = r"""(() => {
+ try { window.__qrWatch && window.__qrWatch.disconnect(); } catch (e) {}
+ const re = /You.ve been busy/i;
+ const hit = t => {
+   if (!t || t.length > 3000 || !re.test(t)) return false;
+   const c = t.match(/(\d{1,2}:\d{2}:\d{2})/);
+   console.log("QR_RATE_LIMIT " + (c ? c[1] : ""));
+   return true;
+ };
+ for (const d of document.querySelectorAll('[role="dialog"]')) if (hit(d.textContent)) return;
+ window.__qrWatch = new MutationObserver(ms => {
+   for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1 && hit(n.textContent)) return;
+ });
+ window.__qrWatch.observe(document.body, {childList: true, subtree: true});
+})()"""
+
+
+def ver_tuple(v):
+    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", v.strip().lstrip("v")))
+
+
+def fetch(url, token=""):
+    h = {"User-Agent": "QuestRunner"}
+    if token:
+        h["Authorization"] = "token " + token
+    return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=20).read()
+
+
+def check_update(base, token, out):
+    try:
+        base = base.rstrip("/") + "/"
+        remote_v = fetch(base + "version.txt", token).decode("utf-8", "replace").strip()
+        res = {"version": remote_v, "files": {}}
+        js = fetch(base + "quests.js", token)
+        try:
+            local_js = open(JS_PATH, "rb").read()
+        except OSError:
+            local_js = b""
+        if js.strip() and b"webpackChunkdiscord_app" in js and js.strip() != local_js.strip():
+            res["files"]["quests.js"] = js
+        if ver_tuple(remote_v) > ver_tuple(VERSION):
+            gui = fetch(base + "quest_gui.pyw", token)
+            compile(gui, "quest_gui.pyw", "exec")
+            res["files"]["quest_gui.pyw"] = gui
+        out.put(("update", res))
+    except Exception as e:
+        out.put(("update", {"error": str(e)}))
+
+
+def port_up(port):
+    try:
+        urllib.request.urlopen(f"http://localhost:{port}/json", timeout=3).read()
+        return True
+    except Exception:
+        return False
+
+
+class CDP:
+    def __init__(self, port, out):
+        self.out, self.nid, self.alive = out, 0, True
+        self.lock = threading.Lock()
+        targets = json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=20))
+        pages = [t for t in targets if t.get("type") == "page" and "discord.com" in t.get("url", "")]
+        if not pages:
+            raise RuntimeError("No Discord page found yet. Wait for Discord to finish loading.")
+        self.ws = websocket.create_connection(pages[0]["webSocketDebuggerUrl"], timeout=30,
+                                              suppress_origin=True)
+        self.ws.settimeout(1)
+        threading.Thread(target=self.reader, daemon=True).start()
+        self.send("Runtime.enable")
+
+    def send(self, method, params=None):
+        with self.lock:
+            self.nid += 1
+            i = self.nid
+            self.ws.send(json.dumps({"id": i, "method": method, "params": params or {}}))
+        return i
+
+    def reader(self):
+        while self.alive:
+            try:
+                raw = self.ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            except Exception:
+                break
+            try:
+                self.out.put(("msg", json.loads(raw)))
+            except Exception:
+                pass
+        self.alive = False
+        self.out.put(("closed", None))
+
+    def close(self):
+        self.alive = False
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def find_launch(folder, port):
+    base = os.path.join(os.environ.get("LocalAppData", ""), folder)
+    flag = f"--remote-debugging-port={port}"
+    apps = []
+    try:
+        for d in os.listdir(base):
+            if d.startswith("app-") and os.path.exists(os.path.join(base, d, f"{folder}.exe")):
+                ver = tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", d[4:]))
+                apps.append((ver, d))
+    except OSError:
+        pass
+    if apps:
+        d = max(apps)[1]
+        return [os.path.join(base, d, f"{folder}.exe"), flag], os.path.join(base, d)
+    upd = os.path.join(base, "Update.exe")
+    if os.path.exists(upd):
+        return [upd, "--processStart", f"{folder}.exe", "--process-start-args", flag], base
+    return None, base
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("Quest Runner")
+        root.geometry(CFG["geometry"])
+        root.protocol("WM_DELETE_WINDOW", self.finish)
+        self.cdp = None
+        self.q = queue.Queue()
+        self.lines = []
+        self.pending = {}
+        self.running = False
+        self.busy = False
+        if os.path.exists(ICON_PATH):
+            try:
+                root.iconbitmap(ICON_PATH)
+            except Exception:
+                pass
+        self.build()
+        self.log(f"Quest Runner v{VERSION}", "dim")
+        self.poll()
+        self.tick()
+        if CFG["auto_update"] and CFG["update_url"].strip():
+            threading.Thread(target=check_update, args=(CFG["update_url"], CFG["github_token"].strip(), self.q),
+                             daemon=True).start()
+
+    def apply_window(self):
+        r = self.root
+        r.configure(bg=T.bg)
+        r.attributes("-topmost", bool(CFG["topmost"]))
+        r.update_idletasks()
+        try:
+            dwmapi.DwmSetWindowAttribute(user32.GetParent(r.winfo_id()), 20,
+                                         ctypes.byref(ctypes.c_int(1 if T.dark else 0)), 4)
+        except Exception:
+            pass
+
+    def rebuild(self):
+        for c in self.root.winfo_children():
+            if not isinstance(c, tk.Toplevel):
+                c.destroy()
+        self.build()
+        for text, tag in self.lines:
+            self._insert(text, tag)
+
+
+    def build(self):
+        root = self.root
+        self.apply_window()
+        fam, sz = CFG["font"], CFG["font_size"]
+        self.norm = tkfont.Font(family=fam, size=sz)
+        self.bold = tkfont.Font(family=fam, size=max(8, sz - 1), weight="bold")
+        self.small = tkfont.Font(family=fam, size=max(8, sz - 1))
+        self.mono = tkfont.Font(family="Consolas", size=max(8, sz - 1))
+
+        bar = tk.Frame(root, bg=T.bg2)
+        bar.pack(fill="x")
+        menus = {
+            "Command": [("Launch Discord (debug port)", self.launch), ("Scan quests", self.scan),
+                        ("Start", self.start), ("Stop (reload Discord)", self.stop),
+                        ("Clear log", self.clear_log)],
+            "View": [("Settings...", self.open_settings), ("Open quests.js", self.open_js),
+                     ("Open config folder", self.open_cfg_dir)],
+            "Help": [("About", lambda: messagebox.showinfo("About", f"Quest Runner v{VERSION}"))],
+        }
+        for name, items in menus.items():
+            lbl = tk.Label(bar, text=name, bg=T.bg2, fg=T.fg, font=self.norm, padx=8, pady=4)
+            lbl.pack(side="left")
+            lbl.bind("<Button-1>", lambda e, i=items, l=lbl: self.popup(l, i))
+
+        st = tk.Frame(root, bg=T.bg)
+        st.pack(fill="x", padx=12, pady=(12, 4))
+        self.dot_port = tk.Label(st, text="●", bg=T.bg, fg=T.err, font=self.norm)
+        self.dot_port.pack(side="left")
+        self.lbl_port = tk.Label(st, text="Discord debug port: offline", bg=T.bg, fg=T.fg, font=self.norm)
+        self.lbl_port.pack(side="left", padx=(4, 18))
+        self.dot_run = tk.Label(st, text="●", bg=T.bg, fg=T.dim, font=self.norm)
+        self.dot_run.pack(side="left")
+        self.lbl_run = tk.Label(st, text="Idle", bg=T.bg, fg=T.fg, font=self.norm)
+        self.lbl_run.pack(side="left", padx=4)
+
+        btns = tk.Frame(root, bg=T.bg)
+        btns.pack(fill="x", padx=12, pady=6)
+        self.buttons = {}
+        for key, text, cmd in (("launch", "Launch Discord", self.launch), ("scan", "Scan quests", self.scan),
+                               ("start", "Start", self.start), ("stop", "Stop", self.stop)):
+            b = tk.Button(btns, text=text, command=cmd, bg=T.accent if key == "start" else T.btn,
+                          fg="#ffffff" if key == "start" else T.fg, relief="flat",
+                          activebackground=T.btn_act, activeforeground=T.fg, font=self.norm, padx=12, pady=5)
+            b.pack(side="left", padx=(0, 8))
+            self.buttons[key] = b
+
+        self.prog_lbl = tk.Label(root, text="", bg=T.bg, fg=T.muted, font=self.small, anchor="w", padx=12)
+        self.prog_lbl.pack(fill="x")
+        self.prog_cv = tk.Canvas(root, height=6, bg=T.entry, highlightthickness=0)
+        self.prog_cv.pack(fill="x", padx=12, pady=(2, 8))
+        self.prog_fill = self.prog_cv.create_rectangle(0, 0, 0, 6, fill=T.accent, width=0)
+
+        body = tk.Frame(root, bg=T.bg)
+        body.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        sb = tk.Scrollbar(body)
+        sb.pack(side="right", fill="y")
+        self.txt = tk.Text(body, bg=T.bg2, fg=T.fg, font=self.mono, relief="flat", wrap="word",
+                           state="disabled", yscrollcommand=sb.set, padx=8, pady=6, borderwidth=0)
+        self.txt.pack(side="left", fill="both", expand=True)
+        sb.configure(command=self.txt.yview)
+        for tag, col in (("ok", T.ok), ("err", T.err), ("warn", T.warn), ("dim", T.dim),
+                         ("prog", T.accent), ("norm", T.fg)):
+            self.txt.tag_configure(tag, foreground=col)
+
+    def popup(self, widget, items):
+        m = tk.Menu(self.root, tearoff=0)
+        for t, c in items:
+            m.add_command(label=t, command=c)
+        m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
+
+
+    def _insert(self, text, tag):
+        self.txt.configure(state="normal")
+        self.txt.insert("end", text + "\n", tag)
+        self.txt.configure(state="disabled")
+        self.txt.see("end")
+
+    def log(self, text, tag="norm"):
+        self.lines.append((text, tag))
+        if len(self.lines) > 500:
+            self.lines = self.lines[-400:]
+        self._insert(text, tag)
+
+    def clear_log(self):
+        self.lines = []
+        self.txt.configure(state="normal")
+        self.txt.delete("1.0", "end")
+        self.txt.configure(state="disabled")
+
+    def set_running(self, on):
+        self.running = on
+        self.dot_run.configure(fg=T.ok if on else T.dim)
+        self.lbl_run.configure(text="Running" if on else "Idle")
+        if not on:
+            self.set_progress(None)
+
+    def set_progress(self, pair):
+        if not pair:
+            self.prog_lbl.configure(text="")
+            self.prog_cv.coords(self.prog_fill, 0, 0, 0, 6)
+            return
+        a, b = pair
+        self.prog_lbl.configure(text=f"Progress: {a} / {b} s  ({int(100 * a / max(b, 1))}%)")
+        self.prog_cv.update_idletasks()
+        self.prog_cv.coords(self.prog_fill, 0, 0, self.prog_cv.winfo_width() * min(1, a / max(b, 1)), 6)
+
+    def tick(self):
+        box = []
+        threading.Thread(target=lambda: box.append(port_up(CFG["port"])), daemon=True).start()
+
+        def show():
+            if not box:
+                return self.root.after(200, show)
+            try:
+                up = box[0]
+                self.dot_port.configure(fg=T.ok if up else T.err)
+                self.lbl_port.configure(text=f"Discord debug port: {'online' if up else 'offline'}")
+            except tk.TclError:
+                pass
+            self.root.after(3000, self.tick)
+
+        show()
+
+
+    def connect(self):
+        if self.cdp and self.cdp.alive:
+            return True
+        self.root.update_idletasks()
+        try:
+            try:
+                self.cdp = CDP(CFG["port"], self.q)
+            except (TimeoutError, OSError) as e:
+                if "timed out" not in str(e).lower():
+                    raise
+                self.log("Discord is slow to answer, retrying...", "dim")
+                self.root.update_idletasks()
+                time.sleep(2)
+                self.cdp = CDP(CFG["port"], self.q)
+            return True
+        except Exception as e:
+            self.cdp = None
+            self.log(f"Can't connect: {e}", "err")
+            if not port_up(CFG["port"]):
+                self.log("Discord isn't running with the debug port. Click 'Launch Discord' first.", "warn")
+            return False
+
+    def request(self, method, params, cb):
+        i = self.cdp.send(method, params)
+        self.pending[i] = cb
+        return i
+
+    def poll(self):
+        try:
+            while True:
+                kind, m = self.q.get_nowait()
+                if kind == "update":
+                    self.on_update(m)
+                    continue
+                if kind == "closed":
+                    if self.cdp:
+                        self.log("Connection to Discord closed.", "warn")
+                    self.cdp = None
+                    self.set_running(False)
+                    continue
+                meth = m.get("method")
+                if meth == "Runtime.consoleAPICalled":
+                    text = " ".join(str(a.get("value", a.get("description"))) for a in m["params"]["args"])
+                    self.on_console(text)
+                elif meth == "Runtime.exceptionThrown":
+                    d = m["params"]["exceptionDetails"]
+                    self.log("Error: " + str(d.get("exception", {}).get("description", d.get("text"))), "err")
+                elif "id" in m and m["id"] in self.pending:
+                    self.pending.pop(m["id"])(m)
+        except queue.Empty:
+            pass
+        self.root.after(100, self.poll)
+
+    def on_console(self, text):
+        if text.startswith("QR_RATE_LIMIT"):
+            return self.rate_limited(text.replace("QR_RATE_LIMIT", "").strip())
+        if text.startswith("%c") or "font-weight: bold" in text:
+            return
+        mm = re.search(r"Quest progress: (\d+)/(\d+)", text)
+        if mm:
+            self.set_progress((int(mm.group(1)), int(mm.group(2))))
+            self.log(text, "prog")
+        elif "completed" in text.lower():
+            self.log(text, "ok")
+            if "don't have any" in text.lower():
+                self.set_running(False)
+        elif "don't have any" in text.lower() or "no longer works" in text.lower():
+            self.log(text, "warn")
+            self.set_running(False)
+        else:
+            self.log(text)
+
+
+    def launch(self):
+        if self.busy:
+            return
+        folder = VARIANTS.get(CFG["variant"], "Discord")
+        cmd, cwd = find_launch(folder, CFG["port"])
+        if not cmd:
+            self.log(f"Can't find {CFG['variant']} in {cwd}", "err")
+            return
+        self.log("Using " + cmd[0], "dim")
+        if self.cdp:
+            self.cdp.close()
+            self.cdp = None
+        self.set_running(False)
+        self.busy = True
+        self.log(f"Restarting {CFG['variant']} with debug port {CFG['port']}...", "dim")
+
+        def work():
+            subprocess.call(["taskkill", "/f", "/im", f"{folder}.exe"], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=0x08000000)
+            time.sleep(3)
+            subprocess.Popen(cmd, cwd=cwd, creationflags=0x08000000)
+            for _ in range(60):
+                time.sleep(1)
+                if port_up(CFG["port"]):
+                    time.sleep(6)
+                    return True
+            return False
+
+        box = []
+        threading.Thread(target=lambda: box.append(work()), daemon=True).start()
+
+        def wait():
+            if not box:
+                return self.root.after(300, wait)
+            self.busy = False
+            if box[0]:
+                self.log("Discord is up. Accept your quest, then press Start.", "ok")
+            else:
+                self.log("Debug port never came up. Make sure Discord fully quit first (check the tray).", "err")
+
+        wait()
+
+    def scan(self):
+        if not self.connect():
+            return
+        self.log("Scanning quests...", "dim")
+
+        def done(m):
+            val = m.get("result", {}).get("result", {}).get("value")
+            if not isinstance(val, str) or val.startswith("ERR:"):
+                self.log("Scan failed: " + str(val or m.get("result")) +
+                         "\n(Discord probably updated; quests.js needs updating.)", "err")
+                return
+            data = json.loads(val)
+            if not data:
+                self.log("No active quests found.", "warn")
+            for x in data:
+                flag = "" if x["enrolled"] else "  [NOT ACCEPTED - accept it in Discord]"
+                if not x["supported"]:
+                    flag += "  [unsupported type]"
+                self.log(f"• {x['name']}  ({x['task']})  {x['done']}/{x['target']} s{flag}",
+                         "norm" if x["enrolled"] and x["supported"] else "warn")
+
+        self.request("Runtime.evaluate", {"expression": SCAN_JS, "returnByValue": True}, done)
+
+    def start(self):
+        if self.running:
+            self.log("Already running. Press Stop first to restart.", "warn")
+            return
+        if not os.path.exists(JS_PATH):
+            self.log("quests.js not found next to this file.", "err")
+            return
+        if not self.connect():
+            return
+        with open(JS_PATH, encoding="utf-8") as f:
+            js = "(() => {\n" + f.read() + "\n})()"
+
+        def done(m):
+            exc = m.get("result", {}).get("exceptionDetails")
+            if exc:
+                self.log("Error: " + str(exc.get("exception", {}).get("description", exc.get("text"))), "err")
+                self.log("If this says 'Cannot read properties of undefined', Discord updated and quests.js "
+                         "needs updating.", "warn")
+                self.set_running(False)
+
+        self.set_running(True)
+        self.log("Injected quests.js. Leave this window open.", "dim")
+        self.cdp.send("Runtime.evaluate", {"expression": WATCH_JS})
+        self.request("Runtime.evaluate", {"expression": js, "includeCommandLineAPI": True}, done)
+
+    def on_update(self, info):
+        if info.get("error"):
+            self.log("Update check failed: " + info["error"], "dim")
+            return
+        changed = []
+        for name, data in info["files"].items():
+            path = os.path.join(HERE, name)
+            try:
+                if os.path.exists(path):
+                    shutil.copy2(path, path + ".bak")
+                with open(path, "wb") as f:
+                    f.write(data)
+                changed.append(name)
+            except OSError as e:
+                self.log(f"Couldn't update {name}: {e}", "err")
+        if not changed:
+            self.log("Up to date.", "dim")
+            return
+        self.log("Updated: " + ", ".join(changed) + " (old versions saved as .bak)", "ok")
+        if "quest_gui.pyw" in changed and messagebox.askyesno(
+                "Update installed", f"Updated to v{info['version']}. Restart now?", parent=self.root):
+            subprocess.Popen([sys.executable, os.path.abspath(__file__)])
+            self.finish()
+
+    def rate_limited(self, left):
+        self.log("Discord says you've done too many quests today (\"You've been busy!\")."
+                 + (f" Resets in {left}." if left else ""), "warn")
+        self.stop_quiet("Stopped automatically so it doesn't keep sending requests.")
+
+    def stop_quiet(self, msg):
+        if self.cdp:
+            try:
+                self.cdp.send("Runtime.evaluate", {"expression": "location.reload()"})
+            except Exception:
+                pass
+            self.cdp.close()
+            self.cdp = None
+        self.set_running(False)
+        self.log(msg, "warn")
+
+    def stop(self):
+        if not (self.cdp and self.cdp.alive):
+            self.set_running(False)
+            return
+        if not messagebox.askyesno("Stop", "This reloads Discord to cancel the running script.\n"
+                                   "Quest progress already earned is kept. Continue?", parent=self.root):
+            return
+        self.stop_quiet("Stopped (Discord reloaded).")
+
+    def open_cfg_dir(self):
+        if os.path.isdir(APPDIR):
+            os.startfile(APPDIR)
+
+    def open_js(self):
+        try:
+            os.startfile(JS_PATH)
+        except Exception as e:
+            self.log(f"Can't open quests.js: {e}", "err")
+
+    def finish(self):
+        try:
+            CFG["geometry"] = self.root.geometry().split("+")[0]
+            save_cfg()
+            if self.cdp:
+                self.cdp.close()
+        finally:
+            self.root.destroy()
+
+
+    def open_settings(self):
+        d = tk.Toplevel(self.root)
+        d.title("Settings")
+        d.resizable(False, False)
+        d.transient(self.root)
+        pad = dict(padx=8, pady=4)
+        v = dict(theme=tk.StringVar(value=CFG["theme"]), font=tk.StringVar(value=CFG["font"]),
+                 font_size=tk.IntVar(value=CFG["font_size"]), port=tk.IntVar(value=CFG["port"]),
+                 variant=tk.StringVar(value=CFG["variant"]), topmost=tk.BooleanVar(value=CFG["topmost"]),
+                 auto_update=tk.BooleanVar(value=CFG["auto_update"]), update_url=tk.StringVar(value=CFG["update_url"]),
+                 github_token=tk.StringVar(value=CFG["github_token"]))
+        rows = [("Theme", ttk.Combobox(d, textvariable=v["theme"], values=list(PRESETS), state="readonly", width=16)),
+                ("Font", ttk.Combobox(d, textvariable=v["font"], values=sorted(set(tkfont.families())), width=20)),
+                ("Font size", tk.Spinbox(d, from_=8, to=20, textvariable=v["font_size"], width=5)),
+                ("Discord version", ttk.Combobox(d, textvariable=v["variant"], values=list(VARIANTS),
+                                                 state="readonly", width=16)),
+                ("Debug port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["port"], width=7)),
+                ("Update URL", tk.Entry(d, textvariable=v["update_url"], width=42)),
+                ("GitHub token", tk.Entry(d, textvariable=v["github_token"], width=42, show="*"))]
+        for r, (t, w) in enumerate(rows):
+            tk.Label(d, text=t, anchor="w").grid(row=r, column=0, sticky="w", **pad)
+            w.grid(row=r, column=1, sticky="w", **pad)
+        tk.Checkbutton(d, text="Always on top", variable=v["topmost"]).grid(
+            row=len(rows), column=0, columnspan=2, sticky="w", **pad)
+        tk.Checkbutton(d, text="Check for updates on start", variable=v["auto_update"]).grid(
+            row=len(rows) + 1, column=0, columnspan=2, sticky="w", **pad)
+
+        def apply():
+            try:
+                CFG.update(theme=v["theme"].get(), font=v["font"].get() or "Segoe UI",
+                           font_size=int(v["font_size"].get()), port=int(v["port"].get()),
+                           variant=v["variant"].get(), topmost=bool(v["topmost"].get()),
+                           auto_update=bool(v["auto_update"].get()), update_url=v["update_url"].get().strip(),
+                           github_token=v["github_token"].get().strip())
+            except (tk.TclError, ValueError):
+                messagebox.showerror("Settings", "Invalid number.", parent=d)
+                return
+            apply_theme()
+            save_cfg()
+            self.rebuild()
+
+        bf = tk.Frame(d)
+        bf.grid(row=len(rows) + 2, column=0, columnspan=2, pady=10)
+        tk.Button(bf, text="Apply", width=9, command=apply).pack(side="left", padx=4)
+        tk.Button(bf, text="Close", width=9, command=d.destroy).pack(side="left", padx=4)
+
+
+if __name__ == "__main__":
+    try:
+        ensure_deps()
+        load_cfg()
+        apply_theme()
+        root = tk.Tk()
+        root.report_callback_exception = lambda *a: show_error("".join(traceback.format_exception(*a)))
+        App(root)
+        root.mainloop()
+    except SystemExit:
+        raise
+    except BaseException:
+        show_error(traceback.format_exc())
