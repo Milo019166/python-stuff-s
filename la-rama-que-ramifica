@@ -66,7 +66,7 @@ PRESETS = {
     "Forest": dict(bg="#0f1a14", fg="#e8fff0", accent="#2ecc71"),
 }
 VARIANTS = {"Discord": "Discord", "Canary": "DiscordCanary", "PTB": "DiscordPTB"}
-CFG_DEFAULT = dict(theme="Dark", font="Segoe UI", font_size=10, port=9222, variant="Discord",
+CFG_DEFAULT = dict(theme="Dark", font="Segoe UI", font_size=10, port=9222, variant="Auto",
                    topmost=False, geometry="560x600")
 CFG = copy.deepcopy(CFG_DEFAULT)
 T = SimpleNamespace()
@@ -196,6 +196,23 @@ class CDP:
             self.ws.close()
         except Exception:
             pass
+
+
+def pick_folder():
+    v = CFG["variant"]
+    if v in VARIANTS:
+        return VARIANTS[v]
+    base = os.environ.get("LocalAppData", "")
+    installed = [n for n in VARIANTS.values() if os.path.isdir(os.path.join(base, n))]
+    try:
+        out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=10,
+                             creationflags=0x08000000).stdout.lower()
+    except Exception:
+        out = ""
+    for n in installed:
+        if n.lower() + ".exe" in out:
+            return n
+    return installed[0] if installed else "Discord"
 
 
 def find_launch(folder, port):
@@ -457,10 +474,10 @@ class App:
     def launch(self):
         if self.busy:
             return
-        folder = VARIANTS.get(CFG["variant"], "Discord")
+        folder = pick_folder()
         cmd, cwd = find_launch(folder, CFG["port"])
         if not cmd:
-            self.log(f"Can't find {CFG['variant']} in {cwd}", "err")
+            self.log(f"Can't find {folder} in {cwd}", "err")
             return
         self.log("Using " + cmd[0], "dim")
         if self.cdp:
@@ -468,7 +485,7 @@ class App:
             self.cdp = None
         self.set_running(False)
         self.busy = True
-        self.log(f"Restarting {CFG['variant']} with debug port {CFG['port']}...", "dim")
+        self.log(f"Restarting {folder} with debug port {CFG['port']}...", "dim")
 
         def work():
             subprocess.call(["taskkill", "/f", "/im", f"{folder}.exe"], stdout=subprocess.DEVNULL,
@@ -601,7 +618,7 @@ class App:
         rows = [("Theme", ttk.Combobox(d, textvariable=v["theme"], values=list(PRESETS), state="readonly", width=16)),
                 ("Font", ttk.Combobox(d, textvariable=v["font"], values=sorted(set(tkfont.families())), width=20)),
                 ("Font size", tk.Spinbox(d, from_=8, to=20, textvariable=v["font_size"], width=5)),
-                ("Discord version", ttk.Combobox(d, textvariable=v["variant"], values=list(VARIANTS),
+                ("Discord version", ttk.Combobox(d, textvariable=v["variant"], values=["Auto"] + list(VARIANTS),
                                                  state="readonly", width=16)),
                 ("Debug port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["port"], width=7))]
         for r, (t, w) in enumerate(rows):
