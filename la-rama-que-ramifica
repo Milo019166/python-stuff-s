@@ -200,9 +200,9 @@ class CDP:
 
 def pick_folder():
     v = CFG["variant"]
-    if v in VARIANTS:
-        return VARIANTS[v]
     base = os.environ.get("LocalAppData", "")
+    if v in VARIANTS and os.path.isdir(os.path.join(base, VARIANTS[v])):
+        return VARIANTS[v]
     installed = [n for n in VARIANTS.values() if os.path.isdir(os.path.join(base, n))]
     try:
         out = subprocess.run(["tasklist"], capture_output=True, text=True, timeout=10,
