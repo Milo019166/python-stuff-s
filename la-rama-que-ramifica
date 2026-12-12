@@ -65,9 +65,11 @@ PRESETS = {
     "Purple": dict(bg="#1e1b2e", fg="#ffffff", accent="#a78bfa"),
     "Forest": dict(bg="#0f1a14", fg="#e8fff0", accent="#2ecc71"),
 }
+BROWSER_TASKS = ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ACTIVITY")
 VARIANTS = {"Discord": "Discord", "Canary": "DiscordCanary", "PTB": "DiscordPTB"}
 CFG_DEFAULT = dict(theme="Dark", font="Segoe UI", font_size=10, port=9222, variant="Auto",
-                   topmost=False, geometry="560x600", auto_run=True)
+                   topmost=False, geometry="560x600", auto_run=True,
+                   browser="Auto", browser_port=9223)
 CFG = copy.deepcopy(CFG_DEFAULT)
 T = SimpleNamespace()
 
@@ -119,13 +121,13 @@ SCAN_JS = r"""(() => { try {
  let wp = webpackChunkdiscord_app.push([[Symbol()], {}, r => r]); webpackChunkdiscord_app.pop();
  let Q = Object.values(wp.c).find(x => x?.exports?.A?.__proto__?.getQuest).exports.A;
  const sup = ["WATCH_VIDEO","PLAY_ON_DESKTOP","STREAM_ON_DESKTOP","PLAY_ACTIVITY","WATCH_VIDEO_ON_MOBILE"];
- return JSON.stringify([...Q.quests.values()].filter(x => new Date(x.config.expiresAt).getTime() > Date.now() && !x.userStatus?.completedAt).map(x => {
+ return JSON.stringify({app: typeof DiscordNative !== "undefined", quests: [...Q.quests.values()].filter(x => new Date(x.config.expiresAt).getTime() > Date.now() && !x.userStatus?.completedAt).map(x => {
    const tc = x.config.taskConfig ?? x.config.taskConfigV2;
    const t = sup.find(y => tc.tasks[y] != null) || Object.keys(tc.tasks)[0];
    return {name: x.config.messages.questName, task: t, target: tc.tasks[t]?.target ?? 0,
            done: Math.floor(x.userStatus?.progress?.[t]?.value ?? 0), enrolled: !!x.userStatus?.enrolledAt,
            supported: sup.includes(t)};
- }));
+ })});
 } catch (e) { return "ERR:" + e.message } })()"""
 
 
@@ -156,7 +158,7 @@ def port_up(port):
 
 class CDP:
     def __init__(self, port, out):
-        self.out, self.nid, self.alive = out, 0, True
+        self.out, self.nid, self.alive, self.port = out, 0, True, port
         self.lock = threading.Lock()
         targets = json.load(urllib.request.urlopen(f"http://localhost:{port}/json", timeout=20))
         pages = [t for t in targets if t.get("type") == "page" and "discord.com" in t.get("url", "")]
@@ -213,6 +215,19 @@ def pick_folder():
         if n.lower() + ".exe" in out:
             return n
     return installed[0] if installed else "Discord"
+
+
+def find_browser(pref):
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    la = os.environ.get("LocalAppData", "")
+    chrome = [os.path.join(b, r"Google\Chrome\Application\chrome.exe") for b in (pf, pf86, la)]
+    edge = [os.path.join(b, r"Microsoft\Edge\Application\msedge.exe") for b in (pf86, pf)]
+    order = {"Chrome": chrome, "Edge": edge}.get(pref) or (chrome + edge)
+    for path in order:
+        if os.path.exists(path):
+            return path
+    return None
 
 
 def find_launch(folder, port):
@@ -273,6 +288,10 @@ class App:
         self.running = False
         self.busy = False
         self.port_ok = False
+        self.app_up = False
+        self.br_up = False
+        self.prefer = "app"
+        self.is_app = True
         self.auto_paused = False
         self.connecting = False
         self.cooldown = 0.0
@@ -319,7 +338,8 @@ class App:
         bar = tk.Frame(root, bg=T.bg2)
         bar.pack(fill="x")
         menus = {
-            "Command": [("Launch Discord (debug port)", self.launch), ("Scan quests", self.scan),
+            "Command": [("Launch Discord (debug port)", self.launch), ("Launch Browser (debug port)", self.launch_browser),
+                        ("Scan quests", self.scan),
                         ("Start", self.start), ("Stop (reload Discord)", self.stop),
                         ("Clear log", self.clear_log)],
             "View": [("Settings...", self.open_settings), ("Open quests.js", self.open_js),
@@ -349,12 +369,12 @@ class App:
         btns = tk.Frame(root, bg=T.bg)
         btns.pack(fill="x", padx=12, pady=6)
         self.buttons = {}
-        for key, text, cmd in (("launch", "Launch Discord", self.launch), ("scan", "Scan quests", self.scan),
+        for key, text, cmd in (("launch", "Launch Discord", self.launch), ("browser", "Launch Browser", self.launch_browser), ("scan", "Scan quests", self.scan),
                                ("start", "Start", self.start), ("stop", "Stop", self.stop)):
             b = tk.Button(btns, text=text, command=cmd, bg=T.accent if key == "start" else T.btn,
                           fg="#ffffff" if key == "start" else T.fg, relief="flat",
-                          activebackground=T.btn_act, activeforeground=T.fg, font=self.norm, padx=12, pady=5)
-            b.pack(side="left", padx=(0, 8))
+                          activebackground=T.btn_act, activeforeground=T.fg, font=self.norm, padx=9, pady=5)
+            b.pack(side="left", padx=(0, 6))
             self.buttons[key] = b
 
         self.queue_box = tk.Frame(root, bg=T.bg2)
@@ -446,21 +466,35 @@ class App:
 
     def tick(self):
         box = []
-        threading.Thread(target=lambda: box.append(port_up(CFG["port"])), daemon=True).start()
+        threading.Thread(target=lambda: box.append((port_up(CFG["port"]), port_up(CFG["browser_port"]))),
+                         daemon=True).start()
 
         def show():
             if not box:
                 return self.root.after(200, show)
             try:
-                up = box[0]
+                self.app_up, self.br_up = box[0]
+                up = self.app_up or self.br_up
                 self.port_ok = up
+                where = " (browser)" if self.active_port() == CFG["browser_port"] else " (app)"
                 self.dot_port.configure(fg=T.ok if up else T.err)
-                self.lbl_port.configure(text=f"Discord debug port: {'online' if up else 'offline'}")
+                self.lbl_port.configure(text="Discord debug port: " + ("online" + where if up else "offline"))
             except tk.TclError:
                 pass
             self.root.after(3000, self.tick)
 
         show()
+
+    def active_port(self):
+        if self.cdp and self.cdp.alive:
+            return self.cdp.port
+        if self.prefer == "browser" and self.br_up:
+            return CFG["browser_port"]
+        if self.app_up:
+            return CFG["port"]
+        if self.br_up:
+            return CFG["browser_port"]
+        return CFG["port"]
 
 
     def connect(self):
@@ -469,20 +503,20 @@ class App:
         self.root.update_idletasks()
         try:
             try:
-                self.cdp = CDP(CFG["port"], self.q)
+                self.cdp = CDP(self.active_port(), self.q)
             except (TimeoutError, OSError) as e:
                 if "timed out" not in str(e).lower():
                     raise
                 self.log("Discord is slow to answer, retrying...", "dim")
                 self.root.update_idletasks()
                 time.sleep(2)
-                self.cdp = CDP(CFG["port"], self.q)
+                self.cdp = CDP(self.active_port(), self.q)
             return True
         except Exception as e:
             self.cdp = None
             self.log(f"Can't connect: {e}", "err")
-            if not port_up(CFG["port"]):
-                self.log("Discord isn't running with the debug port. Click 'Launch Discord' first.", "warn")
+            if not port_up(self.active_port()):
+                self.log("Discord isn't running with the debug port. Click 'Launch Discord' or 'Launch Browser' first.", "warn")
             return False
 
     def request(self, method, params, cb):
@@ -555,6 +589,7 @@ class App:
             self.cdp.close()
             self.cdp = None
         self.set_running(False)
+        self.prefer = "app"
         self.busy = True
         self.log(f"Restarting {folder} with debug port {CFG['port']}...", "dim")
 
@@ -584,15 +619,19 @@ class App:
 
         wait()
 
+    def can_run(self, q):
+        return q["enrolled"] and q["supported"] and (self.is_app or q["task"] in BROWSER_TASKS)
+
     def queue_rows(self):
-        ok = [q for q in self.raw if q["enrolled"] and q["supported"]]
+        ok = [q for q in self.raw if self.can_run(q)]
         ok.reverse()
         rows = []
         for i, q in enumerate(ok):
             rows.append((("Running" if self.running else "Next") if i == 0 else f"Queued #{i + 1}", q))
         for q in self.raw:
-            if not (q["enrolled"] and q["supported"]):
-                rows.append(("Not accepted" if not q["enrolled"] else "Unsupported", q))
+            if not self.can_run(q):
+                rows.append(("Not accepted" if not q["enrolled"] else "Unsupported" if not q["supported"]
+                             else "Desktop only", q))
         for q in self.done_list:
             rows.append(("Done", q))
         return rows
@@ -613,7 +652,7 @@ class App:
             tk.Label(inner, text="No quests loaded", bg=T.bg2, fg=T.dim, font=self.small, anchor="w",
                      padx=10, pady=4).pack(fill="x")
         colors = {"Running": T.accent, "Next": T.ok, "Queued": T.muted, "Not accepted": T.warn,
-                  "Unsupported": T.dim, "Done": T.ok}
+                  "Unsupported": T.dim, "Desktop only": T.warn, "Done": T.ok}
         order = 0
         for st, q in rows:
             runnable = st in ("Running", "Next") or st.startswith("Queued")
@@ -625,7 +664,7 @@ class App:
             f.pack(fill="x")
             tk.Label(f, text=str(order) if runnable else "-", bg=bgc, fg=T.muted, font=self.bold,
                      width=3).pack(side="left")
-            tk.Label(f, text=key, bg=bgc, fg=colors.get(key, T.fg), font=self.bold, width=12,
+            tk.Label(f, text=key, bg=bgc, fg=colors.get(key, T.fg), font=self.bold, width=13,
                      anchor="w").pack(side="left")
             prog = "" if st == "Done" else (f"{q['done']}/{q['target']} s" if q["target"] else "")
             tk.Label(f, text=prog, bg=bgc, fg=T.muted, font=self.small, padx=8).pack(side="right")
@@ -670,7 +709,7 @@ class App:
 
                     def work():
                         try:
-                            self.q.put(("cdp", CDP(CFG["port"], self.q)))
+                            self.q.put(("cdp", CDP(self.active_port(), self.q)))
                         except Exception:
                             self.q.put(("cdp", None))
 
@@ -690,6 +729,53 @@ class App:
         self.render_queue()
         self.root.after(3000, lambda: self.scan(quiet=True))
 
+    def launch_browser(self):
+        if self.busy:
+            return
+        exe = find_browser(CFG["browser"])
+        if not exe:
+            self.log("Couldn't find Chrome or Edge.", "err")
+            return
+        port = CFG["browser_port"]
+        if self.cdp:
+            self.cdp.close()
+            self.cdp = None
+        self.set_running(False)
+        self.prefer = "browser"
+        profile = os.path.join(APPDIR, "browser-profile")
+        self.busy = True
+        self.log(f"Opening {os.path.basename(exe)} with debug port {port}. Log in to Discord there (first time only).",
+                 "dim")
+
+        def work():
+            if port_up(port):
+                return True
+            try:
+                subprocess.Popen([exe, f"--remote-debugging-port={port}", f"--user-data-dir={profile}",
+                                  "--no-first-run", "--no-default-browser-check", "https://discord.com/app"])
+            except Exception:
+                return False
+            for _ in range(40):
+                time.sleep(1)
+                if port_up(port):
+                    return True
+            return False
+
+        box = []
+        threading.Thread(target=lambda: box.append(work()), daemon=True).start()
+
+        def wait():
+            if not box:
+                return self.root.after(300, wait)
+            self.busy = False
+            if box[0]:
+                self.log("Browser is up. Log in if needed, accept your quest, then press Start.", "ok")
+            else:
+                self.log("Browser debug port never came up. Close any browser using that profile and try again.",
+                         "err")
+
+        wait()
+
     def scan(self, quiet=False):
         if quiet:
             if not (self.cdp and self.cdp.alive):
@@ -707,9 +793,12 @@ class App:
                              "\n(Discord probably updated; quests.js needs updating.)", "err")
                 return
             finished = {q["name"] for q in self.done_list}
-            self.raw = [q for q in json.loads(val) if q["name"] not in finished]
+            obj = json.loads(val)
+            self.is_app = obj.get("app", True) if isinstance(obj, dict) else True
+            items = obj["quests"] if isinstance(obj, dict) else obj
+            self.raw = [q for q in items if q["name"] not in finished]
             self.render_queue()
-            ready = sum(1 for q in self.raw if q["enrolled"] and q["supported"])
+            ready = sum(1 for q in self.raw if self.can_run(q))
             if not quiet:
                 self.log(f"Found {len(self.raw)} quest(s), {ready} ready to run.", "dim")
             if (ready and CFG["auto_run"] and not self.auto_paused and not self.running and not self.busy
@@ -730,7 +819,11 @@ class App:
             return
         self.auto_paused = False
         with open(JS_PATH, encoding="utf-8") as f:
-            js = "(() => {\n" + f.read() + "\n})()"
+            body = f.read()
+        body = re.sub(r"(const supportedTasks = )(\[[^\]]*\])", lambda m: m.group(1) +
+                      '(typeof DiscordNative === "undefined" ? ["WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ACTIVITY"] : '
+                      + m.group(2) + ")", body, count=1)
+        js = "(() => {\n" + body + "\n})()"
 
         def done(m):
             exc = m.get("result", {}).get("exceptionDetails")
@@ -803,13 +896,17 @@ class App:
         pad = dict(padx=8, pady=4)
         v = dict(theme=tk.StringVar(value=CFG["theme"]), font=tk.StringVar(value=CFG["font"]),
                  font_size=tk.IntVar(value=CFG["font_size"]), port=tk.IntVar(value=CFG["port"]),
-                 variant=tk.StringVar(value=CFG["variant"]), topmost=tk.BooleanVar(value=CFG["topmost"]))
+                 variant=tk.StringVar(value=CFG["variant"]), topmost=tk.BooleanVar(value=CFG["topmost"]),
+                 browser=tk.StringVar(value=CFG["browser"]), browser_port=tk.IntVar(value=CFG["browser_port"]))
         rows = [("Theme", ttk.Combobox(d, textvariable=v["theme"], values=list(PRESETS), state="readonly", width=16)),
                 ("Font", ttk.Combobox(d, textvariable=v["font"], values=sorted(set(tkfont.families())), width=20)),
                 ("Font size", tk.Spinbox(d, from_=8, to=20, textvariable=v["font_size"], width=5)),
                 ("Discord version", ttk.Combobox(d, textvariable=v["variant"], values=["Auto"] + list(VARIANTS),
                                                  state="readonly", width=16)),
-                ("Debug port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["port"], width=7))]
+                ("Debug port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["port"], width=7)),
+                ("Browser", ttk.Combobox(d, textvariable=v["browser"], values=["Auto", "Chrome", "Edge"],
+                                         state="readonly", width=16)),
+                ("Browser port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["browser_port"], width=7))]
         for r, (t, w) in enumerate(rows):
             tk.Label(d, text=t, anchor="w").grid(row=r, column=0, sticky="w", **pad)
             w.grid(row=r, column=1, sticky="w", **pad)
@@ -820,7 +917,8 @@ class App:
             try:
                 CFG.update(theme=v["theme"].get(), font=v["font"].get() or "Segoe UI",
                            font_size=int(v["font_size"].get()), port=int(v["port"].get()),
-                           variant=v["variant"].get(), topmost=bool(v["topmost"].get()))
+                           variant=v["variant"].get(), topmost=bool(v["topmost"].get()),
+                           browser=v["browser"].get(), browser_port=int(v["browser_port"].get()))
             except (tk.TclError, ValueError):
                 messagebox.showerror("Settings", "Invalid number.", parent=d)
                 return
