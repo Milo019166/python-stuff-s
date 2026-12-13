@@ -1,4 +1,4 @@
-import os, sys, time, importlib, importlib.util, subprocess, threading, urllib.request, urllib.parse, ctypes
+import os, sys, re, time, shutil, importlib, importlib.util, subprocess, threading, urllib.request, urllib.parse, ctypes
 import tkinter as tk
 from tkinter import messagebox
 
@@ -6,7 +6,10 @@ BASE = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/l
 FILES = [("Icon.jpg", "Icon.jpg", False),
          ("la-rama-que-ramifica", "quest_gui.pyw", True),
          ("the Js", "quests.js", True)]
-HERE = os.path.dirname(os.path.abspath(__file__))
+LOADER_VERSION = "1.0.0"
+LOADER_REMOTE = "QuestLoader"
+SELF_PATH = os.path.abspath(__file__)
+HERE = os.path.dirname(SELF_PATH)
 APP_DIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner", "app")
 ICON_SRC = os.path.join(APP_DIR, "Icon.jpg")
 ICON_ICO = os.path.join(APP_DIR, "icon.ico")
@@ -168,9 +171,41 @@ def run_setup(missing):
         return "closed"
 
 
-def fetch(name):
+def fetch(name, timeout=20):
     req = urllib.request.Request(BASE + urllib.parse.quote(name), headers={"User-Agent": "QuestRunner"})
-    return urllib.request.urlopen(req, timeout=20).read()
+    return urllib.request.urlopen(req, timeout=timeout).read()
+
+
+def ver_tuple(v):
+    return tuple(int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", v.strip().lstrip("v")))
+
+
+def self_update():
+    if "--updated" in sys.argv:
+        return False
+    try:
+        data = fetch(LOADER_REMOTE, timeout=8)
+        text = data.decode("utf-8")
+        m = re.search(r'^LOADER_VERSION\s*=\s*"([^"]+)"', text, re.M)
+        if not m or ver_tuple(m.group(1)) <= ver_tuple(LOADER_VERSION):
+            return False
+        compile(text, LOADER_REMOTE, "exec")
+        if "def main" not in text:
+            return False
+        shutil.copy2(SELF_PATH, SELF_PATH + ".bak")
+        with open(SELF_PATH + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(SELF_PATH + ".tmp", SELF_PATH)
+        return True
+    except Exception:
+        return False
+
+
+def relaunch():
+    exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(exe):
+        exe = sys.executable
+    subprocess.Popen([exe, SELF_PATH, "--updated"], cwd=HERE, creationflags=0x08000000)
 
 
 def valid(name, data):
@@ -233,6 +268,12 @@ def set_win_icon(root, ico):
 def worker(st):
     problems, notes = [], []
     try:
+        st["msg"] = "Checking for a loader update..."
+        if self_update():
+            st["restart"] = True
+            st["msg"] = "Loader updated. Restarting..."
+            st["done"] = True
+            return
         st["msg"] = "Checking requirements..."
         miss = missing_pkgs()
         if miss:
@@ -390,6 +431,16 @@ class Splash:
     def finish(self):
         st = self.st
         self.finishing = True
+        if st.get("restart"):
+            if st.get("readme"):
+                try:
+                    os.remove(README_PATH)
+                except OSError:
+                    pass
+            relaunch()
+            self.finishing = "closed"
+            self.root.destroy()
+            return
         if st["problems"]:
             messagebox.showerror("Quest Loader", "Couldn't download the app:\n\n" + "\n".join(st["problems"]),
                                  parent=self.root)
