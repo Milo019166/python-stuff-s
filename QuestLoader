@@ -81,6 +81,19 @@ quest_loader.pyw. It shows behind the spinning icon on the loader window.
 NOTICE
 This tool automates Discord quests, which Discord's Terms of Service do not
 allow. Your account could be limited or banned. Use it at your own risk.
+
+
+
+
+
+
+
+
+
+
+
+
+Hi komaru
 """
 
 REQS = [("websocket-client", "websocket", True), ("Pillow", "PIL", False)]
