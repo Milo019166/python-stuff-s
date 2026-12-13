@@ -1,0 +1,443 @@
+import os, sys, time, importlib, importlib.util, subprocess, threading, urllib.request, urllib.parse, ctypes
+import tkinter as tk
+from tkinter import messagebox
+
+BASE = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/la-rama-que-ramifica/"
+FILES = [("Icon.jpg", "Icon.jpg", False),
+         ("la-rama-que-ramifica", "quest_gui.pyw", True),
+         ("the Js", "quests.js", True)]
+HERE = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner", "app")
+ICON_SRC = os.path.join(APP_DIR, "Icon.jpg")
+ICON_ICO = os.path.join(APP_DIR, "icon.ico")
+CUSTOM_EXTS = ("gif", "webp", "png", "jpg", "jpeg")
+W, H = 360, 340
+SPIN = 150
+BG, ACCENT = "#202020", "#5865f2"
+SPIN_DEG_PER_SEC = 45
+
+README_TEXT = """QUEST RUNNER
+============
+
+Completes the Discord quests you have accepted.
+
+WHAT YOU NEED
+- Windows
+- Python 3 from python.org (tick "Add Python to PATH" while installing)
+- Internet when you launch it, because the loader downloads the latest version
+
+FIRST RUN
+1. Double-click quest_loader.pyw.
+2. A PowerShell window may open and ask to install two Python packages
+   (websocket-client and Pillow). Type Y and press Enter. When it says
+   Installed, press Enter to close the window.
+3. The loader downloads the app and starts it. This file opens once, the
+   first time only.
+
+USING IT
+1. Click Launch Discord. It closes Discord and reopens it with a debug port.
+   The status at the top turns green and says online.
+2. In Discord, open Quests and accept the quest you want to do.
+3. Auto-run is on by default and starts accepted quests right away. With
+   Auto-run off, click Scan quests, then Start.
+4. Leave the window open until the quest finishes.
+
+QUEST QUEUE
+Quests are listed in the order they will run.
+  Running / Next   the quest being done now, or the one that starts first
+  Queued           waiting for its turn
+  Not accepted     accept it in Discord first
+  Unsupported      a quest type this tool cannot do
+  Done             finished during this session
+
+QUEST TYPES
+Video quests finish much faster than their length.
+Game quests take the full time shown (900 s is 15 minutes).
+Stream quests take the full time and need at least one other person in the
+voice channel.
+
+DAILY LIMIT
+If Discord shows "You've been busy!", the app stops by itself and shows how
+long until it resets. Auto-run stays paused until you toggle it or press Start.
+
+TROUBLESHOOTING
+- Debug port offline: click Launch Discord and wait for it to load. Make sure
+  Discord fully quit first (check the system tray).
+- "Cannot read properties of undefined": Discord changed its code. Close and
+  reopen the loader to get the latest quest script. If it still fails, the
+  script needs an update from the author.
+- Nothing found: accept the quest in Discord first, then click Scan quests.
+- Discord Phoenix, the new client, is not supported. Use the classic client.
+- If the loader says it can't download, check your internet connection. It
+  keeps using the last saved copy when it is offline.
+
+LOADER IMAGE
+Put a file named loader.gif (or loader.png, loader.webp, loader.jpg) next to
+quest_loader.pyw. It shows behind the spinning icon on the loader window.
+
+NOTICE
+This tool automates Discord quests, which Discord's Terms of Service do not
+allow. Your account could be limited or banned. Use it at your own risk.
+"""
+
+REQS = [("websocket-client", "websocket", True), ("Pillow", "PIL", False)]
+README_PATH = os.path.join(HERE, "README.txt")
+SETUP_PS1 = os.path.join(APP_DIR, "setup.ps1")
+SETUP_RESULT = os.path.join(APP_DIR, "setup.result")
+
+Image = ImageTk = ImageDraw = ImageOps = None
+
+
+def load_pil():
+    global Image, ImageTk, ImageDraw, ImageOps
+    try:
+        from PIL import Image as I, ImageTk as T, ImageDraw as D, ImageOps as O
+        Image, ImageTk, ImageDraw, ImageOps = I, T, D, O
+        return True
+    except Exception:
+        return False
+
+
+def python_exe():
+    exe = os.path.join(os.path.dirname(sys.executable), "python.exe")
+    return exe if os.path.exists(exe) else sys.executable
+
+
+def missing_pkgs():
+    importlib.invalidate_caches()
+    out = []
+    for pip, mod, required in REQS:
+        try:
+            found = importlib.util.find_spec(mod) is not None
+        except Exception:
+            found = False
+        if not found:
+            out.append((pip, mod, required))
+    return out
+
+
+def silent_install(names):
+    quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                 creationflags=0x08000000)
+    try:
+        subprocess.call([python_exe(), "-m", "ensurepip", "--upgrade"], **quiet)
+        subprocess.check_call([python_exe(), "-m", "pip", "install", "--quiet"] + list(names), **quiet)
+    except Exception:
+        pass
+    importlib.invalidate_caches()
+
+
+def ps_quote(text):
+    return "'" + text.replace("'", "''") + "'"
+
+
+def run_setup(missing):
+    names = [m[0] for m in missing]
+    what = {"websocket-client": "talks to Discord", "Pillow": "loader images"}
+    lines = ['$host.UI.RawUI.WindowTitle = "Quest Runner - setup"',
+             'Write-Host ""',
+             'Write-Host "Quest Runner needs these Python packages:" -ForegroundColor Cyan']
+    for n in names:
+        lines.append('Write-Host "  ' + n + '  (' + what.get(n, "") + ')"')
+    lines += ['Write-Host ""',
+              '$a = Read-Host "Install them now? (Y/N)"',
+              "$result = " + ps_quote(SETUP_RESULT),
+              "if ($a -match '^(y|yes)$') {",
+              "  & " + ps_quote(python_exe()) + " -m pip install --upgrade " + " ".join(names),
+              '  if ($LASTEXITCODE -eq 0) { Set-Content $result "ok"; Write-Host "Installed." -ForegroundColor Green } else { Set-Content $result "failed"; Write-Host "Install failed. See the messages above." -ForegroundColor Red }',
+              '} else { Set-Content $result "declined"; Write-Host "Skipped." }',
+              'Write-Host ""',
+              'Read-Host "Press Enter to close"']
+    os.makedirs(APP_DIR, exist_ok=True)
+    try:
+        os.remove(SETUP_RESULT)
+    except OSError:
+        pass
+    with open(SETUP_PS1, "w", encoding="ascii") as f:
+        f.write("\r\n".join(lines) + "\r\n")
+    try:
+        subprocess.call(["cmd", "/c", "start", "", "/wait", "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                         "-File", SETUP_PS1], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, creationflags=0x08000000)
+    except Exception:
+        return "error"
+    try:
+        with open(SETUP_RESULT, encoding="ascii", errors="replace") as f:
+            return f.read().strip() or "closed"
+    except OSError:
+        return "closed"
+
+
+def fetch(name):
+    req = urllib.request.Request(BASE + urllib.parse.quote(name), headers={"User-Agent": "QuestRunner"})
+    return urllib.request.urlopen(req, timeout=20).read()
+
+
+def valid(name, data):
+    if not data:
+        return False
+    if name.endswith(".pyw"):
+        try:
+            compile(data, name, "exec")
+            return True
+        except SyntaxError:
+            return False
+    if name == "quests.js":
+        return b"webpackChunkdiscord_app" in data
+    if name.lower().endswith(".jpg"):
+        return data[:2] == b"\xff\xd8"
+    return True
+
+
+def square(im):
+    w, h = im.size
+    s = min(w, h)
+    return im.crop(((w - s) // 2, (h - s) // 2, (w + s) // 2, (h + s) // 2))
+
+
+def make_ico():
+    if Image is None or not os.path.exists(ICON_SRC):
+        return
+    try:
+        im = square(Image.open(ICON_SRC).convert("RGBA")).resize((256, 256), Image.LANCZOS)
+        im.save(ICON_ICO, format="ICO", sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (40, 40), (32, 32), (24, 24), (20, 20), (16, 16)])
+    except Exception:
+        pass
+
+
+def set_win_icon(root, ico):
+    try:
+        root.iconbitmap(ico)
+    except Exception:
+        pass
+    try:
+        root.update_idletasks()
+        u = ctypes.windll.user32
+        u.LoadImageW.restype = ctypes.c_void_p
+        u.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        u.GetParent.argtypes = [ctypes.c_void_p]
+        u.GetParent.restype = ctypes.c_void_p
+        hwnd = u.GetParent(root.winfo_id()) or root.winfo_id()
+        sm = u.GetSystemMetrics(49)
+        big = u.LoadImageW(None, ico, 1, 256, 256, 0x10)
+        small = u.LoadImageW(None, ico, 1, sm, sm, 0x10)
+        if big:
+            u.SendMessageW(hwnd, 0x80, 1, big)
+        if small:
+            u.SendMessageW(hwnd, 0x80, 0, small)
+    except Exception:
+        pass
+
+
+def worker(st):
+    problems, notes = [], []
+    try:
+        st["msg"] = "Checking requirements..."
+        miss = missing_pkgs()
+        if miss:
+            st["msg"] = "Waiting for the setup window..."
+            st["p"] = 0.05
+            if run_setup(miss) == "error":
+                st["msg"] = "Installing..."
+                silent_install([m[0] for m in miss])
+        load_pil()
+        need = [m[0] for m in missing_pkgs() if m[2]]
+        if need:
+            raise RuntimeError("Missing required package(s): " + ", ".join(need) +
+                               ".\nInstall them with:  python -m pip install " + " ".join(need))
+        st["msg"] = "Checking for updates..."
+        st["p"] = 0.2
+        os.makedirs(APP_DIR, exist_ok=True)
+        for i, (remote, name, required) in enumerate(FILES):
+            st["msg"] = f"Downloading {name}..."
+            path = os.path.join(APP_DIR, name)
+            try:
+                data = fetch(remote)
+                if not valid(name, data):
+                    raise ValueError("downloaded file looks wrong")
+                with open(path + ".tmp", "wb") as f:
+                    f.write(data)
+                os.replace(path + ".tmp", path)
+            except Exception as e:
+                if required:
+                    (notes if os.path.exists(path) else problems).append(f"{name}: {e}")
+            st["p"] = 0.2 + 0.7 * (i + 1) / len(FILES)
+        st["msg"] = "Preparing icon..."
+        make_ico()
+        st["p"] = 0.95
+        try:
+            with open(os.path.join(APP_DIR, "update.log"), "w", encoding="utf-8") as f:
+                f.write("\n".join(problems + notes) or "ok")
+        except OSError:
+            pass
+    except Exception as e:
+        problems.append(str(e))
+    st["problems"], st["notes"] = problems, notes
+    st["done"] = True
+
+
+def launch():
+    exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(exe):
+        exe = sys.executable
+    subprocess.Popen([exe, os.path.join(APP_DIR, "quest_gui.pyw")], cwd=APP_DIR, creationflags=0x08000000)
+
+
+def circle(path, size):
+    im = square(Image.open(path).convert("RGB")).resize((size, size), Image.LANCZOS).convert("RGBA")
+    big = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(big).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    im.putalpha(big.resize((size, size), Image.LANCZOS))
+    return im
+
+
+class Splash:
+    def __init__(self, root, st):
+        self.root, self.st = root, st
+        root.title("Quest Loader")
+        root.resizable(False, False)
+        root.configure(bg=BG)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{W}x{H}+{(sw - W) // 2}+{(sh - H) // 2}")
+        self.cv = tk.Canvas(root, width=W, height=H, bg=BG, highlightthickness=0)
+        self.cv.pack()
+        self.bg_item = self.cv.create_image(0, 0, anchor="nw")
+        self.spin_item = self.cv.create_image(W // 2, 130)
+        font = ("Segoe UI", 10)
+        self.shadow = self.cv.create_text(W // 2 + 1, 251, text="", fill="#000000", font=font)
+        self.msg = self.cv.create_text(W // 2, 250, text="", fill="#ffffff", font=font)
+        self.cv.create_rectangle(40, 285, W - 40, 291, fill="#333333", width=0)
+        self.fill = self.cv.create_rectangle(40, 285, 40, 291, fill=ACCENT, width=0)
+        self.shown = 0.0
+        self.t0 = time.time()
+        self.spin_base = self.spin_photo = self.bg_photo = self.bg_im = None
+        self.bg_state = "pending"
+        self.icon_set = None
+        self.finishing = False
+        self.tick()
+
+    def set_icon(self):
+        try:
+            stamp = os.path.getmtime(ICON_ICO)
+        except OSError:
+            return
+        if stamp != self.icon_set:
+            self.icon_set = stamp
+            set_win_icon(self.root, ICON_ICO)
+
+    def try_spin(self):
+        if Image is not None and os.path.exists(ICON_SRC):
+            try:
+                self.spin_base = circle(ICON_SRC, SPIN)
+            except Exception:
+                self.spin_base = False
+
+    def try_bg(self):
+        self.bg_state = "off"
+        for ext in CUSTOM_EXTS:
+            p = os.path.join(HERE, "loader." + ext)
+            if os.path.exists(p):
+                try:
+                    self.bg_im = Image.open(p)
+                    self.bg_n = getattr(self.bg_im, "n_frames", 1)
+                    self.bg_i = 0
+                    self.bg_state = "on"
+                    self.bg_tick()
+                except Exception:
+                    self.bg_state = "off"
+                return
+
+    def bg_tick(self):
+        if self.bg_state != "on":
+            return
+        delay = 100
+        try:
+            self.bg_im.seek(self.bg_i)
+            delay = max(30, int(self.bg_im.info.get("duration", 100) or 100))
+            fr = ImageOps.fit(self.bg_im.convert("RGB"), (W, H), Image.BILINEAR)
+            fr = Image.blend(fr, Image.new("RGB", (W, H), (0, 0, 0)), 0.4)
+            self.bg_photo = ImageTk.PhotoImage(fr)
+            self.cv.itemconfigure(self.bg_item, image=self.bg_photo)
+            self.bg_i = (self.bg_i + 1) % self.bg_n
+        except Exception:
+            self.bg_state = "off"
+            return
+        if self.bg_n > 1:
+            self.root.after(delay, self.bg_tick)
+
+    def tick(self):
+        self.set_icon()
+        if Image is not None:
+            if self.bg_state == "pending":
+                self.try_bg()
+            if self.spin_base is None:
+                self.try_spin()
+        if self.spin_base:
+            ang = ((time.time() - self.t0) * SPIN_DEG_PER_SEC) % 360
+            self.spin_photo = ImageTk.PhotoImage(self.spin_base.rotate(-ang, resample=Image.BICUBIC))
+            self.cv.itemconfigure(self.spin_item, image=self.spin_photo)
+        self.shown += (self.st["p"] - self.shown) * 0.15
+        self.cv.coords(self.fill, 40, 285, 40 + (W - 80) * self.shown, 291)
+        for item in (self.shadow, self.msg):
+            self.cv.itemconfigure(item, text=self.st["msg"])
+        if self.st["done"] and not self.finishing:
+            self.finish()
+            if self.finishing == "closed":
+                return
+        self.root.after(33, self.tick)
+
+    def finish(self):
+        st = self.st
+        self.finishing = True
+        if st["problems"]:
+            messagebox.showerror("Quest Loader", "Couldn't download the app:\n\n" + "\n".join(st["problems"]),
+                                 parent=self.root)
+            if st.get("readme"):
+                try:
+                    os.remove(README_PATH)
+                except OSError:
+                    pass
+            self.finishing = "closed"
+            self.root.destroy()
+            return
+        st["p"] = 1.0
+        if st["notes"]:
+            st["msg"] = "Update failed, using the saved copy."
+            wait = 3500
+        else:
+            st["msg"] = "Starting..."
+            wait = 1500
+        launch()
+        if st.get("readme"):
+            try:
+                os.startfile(README_PATH)
+            except Exception:
+                pass
+        self.root.after(wait, self.root.destroy)
+
+
+def main():
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QuestRunner.Loader")
+    except Exception:
+        pass
+    first = not os.path.exists(README_PATH)
+    if first:
+        try:
+            with open(README_PATH, "w", encoding="utf-8") as f:
+                f.write(README_TEXT)
+        except OSError:
+            first = False
+    st = {"p": 0.0, "msg": "Starting...", "done": False, "problems": [], "notes": [], "readme": first}
+    root = tk.Tk()
+    Splash(root, st)
+    threading.Thread(target=worker, args=(st,), daemon=True).start()
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        ctypes.windll.user32.MessageBoxW(None, str(e), "Quest Loader - error", 0x10)
