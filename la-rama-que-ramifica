@@ -1,4 +1,4 @@
-import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time
+import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time, atexit
 import urllib.request
 from types import SimpleNamespace
 
@@ -10,6 +10,7 @@ except ImportError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPDIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner")
+MESSAGE_LOG_PATH = os.path.join(APPDIR, "messages.txt")
 CFG_PATH = os.path.join(APPDIR, "config.json")
 LOG_PATH = os.path.join(APPDIR, "error.log")
 JS_PATH = os.path.join(HERE, "quests.js")
@@ -167,6 +168,16 @@ def check_broadcast(out):
             return
         out.put(("broadcast", {"id": bid, "title": str(data.get("title", "")).strip() or "Quest Runner", "text": text}))
     except Exception:
+        pass
+
+
+def log_message(direction, title, text):
+    try:
+        os.makedirs(APPDIR, exist_ok=True)
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {direction}: {title} - {text}".replace("\n", " ")
+        with open(MESSAGE_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
         pass
 
 
@@ -808,6 +819,7 @@ class App:
             return
         CFG["last_broadcast"] = bid
         save_cfg()
+        log_message("RECEIVED", data["title"], data["text"])
         self.show_toast(data["title"], data["text"])
 
     def show_toast(self, title, text):
@@ -1029,6 +1041,11 @@ class App:
             if self.cdp:
                 self.cdp.close()
         finally:
+            try:
+                if os.path.exists(MESSAGE_LOG_PATH):
+                    os.remove(MESSAGE_LOG_PATH)
+            except OSError:
+                pass
             self.root.destroy()
 
 
@@ -1085,6 +1102,12 @@ if __name__ == "__main__":
         ensure_deps()
         load_cfg()
         apply_theme()
+        try:
+            if os.path.exists(MESSAGE_LOG_PATH):
+                os.remove(MESSAGE_LOG_PATH)
+        except OSError:
+            pass
+        atexit.register(lambda: os.path.exists(MESSAGE_LOG_PATH) and os.remove(MESSAGE_LOG_PATH))
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QuestRunner.App")
         except Exception:
