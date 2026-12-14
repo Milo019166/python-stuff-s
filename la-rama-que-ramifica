@@ -16,7 +16,8 @@ LOG_PATH = os.path.join(APPDIR, "error.log")
 JS_PATH = os.path.join(HERE, "quests.js")
 ICON_PATH = os.path.join(HERE, "icon.ico")
 VERSION = "1.0.0"
-BROADCAST_URL = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/broadcast/broadcast.json"
+NTFY_BASE = "https://ntfy.sh"
+NTFY_PREFIX = "qr-milo019166"
 dwmapi = ctypes.windll.dwmapi
 user32 = ctypes.windll.user32
 dwmapi.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
@@ -71,7 +72,7 @@ BROWSER_TASKS = ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ACTIVITY")
 VARIANTS = {"Discord": "Discord", "Canary": "DiscordCanary", "PTB": "DiscordPTB"}
 CFG_DEFAULT = dict(theme="Dark", font="Segoe UI", font_size=10, port=9222, variant="Auto",
                    topmost=False, geometry="560x600", auto_run=True,
-                   browser="Auto", browser_port=9223, test_mode=False, last_broadcast=None, client_id="")
+                   browser="Auto", browser_port=9223, test_mode=False, last_broadcast=None, client_id="", broadcast_transport="")
 CFG = copy.deepcopy(CFG_DEFAULT)
 T = SimpleNamespace()
 
@@ -160,25 +161,32 @@ def port_up(port):
 
 def check_broadcast(out):
     try:
-        req = urllib.request.Request(BROADCAST_URL, headers={"User-Agent": "QuestRunner"})
-        raw = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8"))
-        entries = raw if isinstance(raw, list) else [raw]
-        my_id = CFG.get("client_id")
+        my_id = CFG.get("client_id") or "unknown"
+        topics = f"{NTFY_PREFIX}-all,{NTFY_PREFIX}-{my_id}"
         old_max = CFG.get("last_broadcast")
+        since = "all" if old_max is None else str(int(old_max))
+        url = f"{NTFY_BASE}/{topics}/json?poll=1&since={since}"
+        req = urllib.request.Request(url, headers={"User-Agent": "QuestRunner"})
+        raw = urllib.request.urlopen(req, timeout=10).read().decode("utf-8")
         new_max = old_max if isinstance(old_max, (int, float)) else 0
         items = []
-        for e in entries:
-            if not isinstance(e, dict):
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
                 continue
-            bid = e.get("id")
-            text = str(e.get("text", "")).strip()
-            if not isinstance(bid, (int, float)) or not text:
+            try:
+                msg = json.loads(line)
+            except Exception:
                 continue
-            new_max = max(new_max, bid)
-            if old_max is not None and bid > old_max:
-                target = e.get("target", "all")
-                if target in ("all", None, "") or target == my_id:
-                    items.append({"id": bid, "title": str(e.get("title", "")).strip() or "Quest Runner", "text": text})
+            if msg.get("event") != "message":
+                continue
+            t = msg.get("time", 0)
+            if not isinstance(t, (int, float)):
+                continue
+            new_max = max(new_max, t)
+            text = str(msg.get("message", "")).strip()
+            if old_max is not None and t > old_max and text:
+                items.append({"id": t, "title": str(msg.get("title", "")).strip() or "Quest Runner", "text": text})
         out.put(("broadcast", {"new_max": new_max, "items": items, "first_ever": old_max is None}))
     except Exception:
         pass
@@ -1133,6 +1141,10 @@ if __name__ == "__main__":
         atexit.register(lambda: os.path.exists(MESSAGE_LOG_PATH) and os.remove(MESSAGE_LOG_PATH))
         if not CFG.get("client_id"):
             CFG["client_id"] = uuid.uuid4().hex[:8]
+            save_cfg()
+        if CFG.get("broadcast_transport") != "ntfy":
+            CFG["broadcast_transport"] = "ntfy"
+            CFG["last_broadcast"] = None
             save_cfg()
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QuestRunner.App")
