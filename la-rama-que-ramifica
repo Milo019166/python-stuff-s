@@ -1,4 +1,4 @@
-import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time, atexit
+import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time, atexit, uuid
 import urllib.request
 from types import SimpleNamespace
 
@@ -71,7 +71,7 @@ BROWSER_TASKS = ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ACTIVITY")
 VARIANTS = {"Discord": "Discord", "Canary": "DiscordCanary", "PTB": "DiscordPTB"}
 CFG_DEFAULT = dict(theme="Dark", font="Segoe UI", font_size=10, port=9222, variant="Auto",
                    topmost=False, geometry="560x600", auto_run=True,
-                   browser="Auto", browser_port=9223, test_mode=False, last_broadcast=None)
+                   browser="Auto", browser_port=9223, test_mode=False, last_broadcast=None, client_id="")
 CFG = copy.deepcopy(CFG_DEFAULT)
 T = SimpleNamespace()
 
@@ -161,12 +161,25 @@ def port_up(port):
 def check_broadcast(out):
     try:
         req = urllib.request.Request(BROADCAST_URL, headers={"User-Agent": "QuestRunner"})
-        data = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8"))
-        bid = data.get("id")
-        text = str(data.get("text", "")).strip()
-        if bid is None or not text or not isinstance(bid, (int, float, str)):
-            return
-        out.put(("broadcast", {"id": bid, "title": str(data.get("title", "")).strip() or "Quest Runner", "text": text}))
+        raw = json.loads(urllib.request.urlopen(req, timeout=8).read().decode("utf-8"))
+        entries = raw if isinstance(raw, list) else [raw]
+        my_id = CFG.get("client_id")
+        old_max = CFG.get("last_broadcast")
+        new_max = old_max if isinstance(old_max, (int, float)) else 0
+        items = []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            bid = e.get("id")
+            text = str(e.get("text", "")).strip()
+            if not isinstance(bid, (int, float)) or not text:
+                continue
+            new_max = max(new_max, bid)
+            if old_max is not None and bid > old_max:
+                target = e.get("target", "all")
+                if target in ("all", None, "") or target == my_id:
+                    items.append({"id": bid, "title": str(e.get("title", "")).strip() or "Quest Runner", "text": text})
+        out.put(("broadcast", {"new_max": new_max, "items": items, "first_ever": old_max is None}))
     except Exception:
         pass
 
@@ -809,20 +822,17 @@ class App:
         t.configure(state="disabled")
 
     def on_broadcast(self, data):
-        bid = data["id"]
-        seen = CFG.get("last_broadcast")
-        if seen is None:
-            CFG["last_broadcast"] = bid
-            save_cfg()
-            return
-        if bid == seen:
-            return
-        CFG["last_broadcast"] = bid
+        CFG["last_broadcast"] = data["new_max"]
         save_cfg()
-        log_message("RECEIVED", data["title"], data["text"])
-        self.show_toast(data["title"], data["text"])
+        if data["first_ever"]:
+            return
+        for item in data["items"]:
+            log_message("RECEIVED", item["title"], item["text"])
+            self.show_toast(item["title"], item["text"])
 
     def show_toast(self, title, text):
+        if not hasattr(self, "_toast_stack"):
+            self._toast_stack = []
         d = tk.Toplevel(self.root)
         d.overrideredirect(True)
         d.attributes("-topmost", True)
@@ -836,10 +846,18 @@ class App:
         d.update_idletasks()
         sw, sh = d.winfo_screenwidth(), d.winfo_screenheight()
         w, h = d.winfo_reqwidth(), d.winfo_reqheight()
-        d.geometry(f"{w}x{h}+{sw - w - 20}+{sh - h - 60}")
+        stack_offset = sum(t[1] + 8 for t in self._toast_stack if t[0].winfo_exists())
+        d.geometry(f"{w}x{h}+{sw - w - 20}+{sh - h - 60 - stack_offset}")
+        self._toast_stack.append((d, h))
+
+        def close():
+            self._toast_stack[:] = [t for t in self._toast_stack if t[0] is not d]
+            if d.winfo_exists():
+                d.destroy()
+
         for w_ in (d, outer, *outer.winfo_children()):
-            w_.bind("<Button-1>", lambda e: d.destroy())
-        d.after(9000, lambda: d.winfo_exists() and d.destroy())
+            w_.bind("<Button-1>", lambda e: close())
+        d.after(9000, close)
 
     def broadcast_tick(self):
         threading.Thread(target=check_broadcast, args=(self.q,), daemon=True).start()
@@ -1068,10 +1086,15 @@ class App:
                 ("Browser", ttk.Combobox(d, textvariable=v["browser"], values=["Auto", "Chrome", "Edge"],
                                          state="readonly", width=16)),
                 ("Browser port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["browser_port"], width=7))]
+        id_row = tk.Frame(d)
+        tk.Label(id_row, text=CFG["client_id"]).pack(side="left")
+        tk.Button(id_row, text="Copy", command=lambda: (d.clipboard_clear(),
+                  d.clipboard_append(CFG["client_id"]))).pack(side="left", padx=(6, 0))
+        rows = rows + [("Your ID", id_row)]
         if not CFG["test_mode"]:
-            for _, w in rows[-2:]:
+            for _, w in rows[-3:]:
                 w.destroy()
-            rows = rows[:-2]
+            rows = rows[:-3]
         for r, (t, w) in enumerate(rows):
             tk.Label(d, text=t, anchor="w").grid(row=r, column=0, sticky="w", **pad)
             w.grid(row=r, column=1, sticky="w", **pad)
@@ -1108,6 +1131,9 @@ if __name__ == "__main__":
         except OSError:
             pass
         atexit.register(lambda: os.path.exists(MESSAGE_LOG_PATH) and os.remove(MESSAGE_LOG_PATH))
+        if not CFG.get("client_id"):
+            CFG["client_id"] = uuid.uuid4().hex[:8]
+            save_cfg()
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QuestRunner.App")
         except Exception:
