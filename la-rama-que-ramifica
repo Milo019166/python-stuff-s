@@ -1,4 +1,4 @@
-import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time
+import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time, hashlib
 import urllib.request
 from types import SimpleNamespace
 
@@ -15,6 +15,9 @@ THEMES_PATH = os.path.join(APPDIR, "themes.json")
 LOG_PATH = os.path.join(APPDIR, "error.log")
 JS_PATH = os.path.join(HERE, "quests.js")
 ICON_PATH = os.path.join(HERE, "icon.ico")
+INTRO_VIDEO_URL = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/la-rama-que-ramifica/im%20bout%20to.mp4"
+INTRO_VIDEO_PATH = os.path.join(APPDIR, "intro_video.mp4")
+INTRO_VIDEO_META = os.path.join(APPDIR, "intro_video.json")
 VERSION = "1.0.0"
 dwmapi = ctypes.windll.dwmapi
 user32 = ctypes.windll.user32
@@ -82,6 +85,7 @@ CFG_DEFAULT = dict(
     topmost=False,
     geometry="560x600",
     auto_run=True,
+    intro_video=True,
     browser="Auto",
     browser_port=9223,
     test_mode=False,
@@ -179,6 +183,148 @@ def apply_theme():
     T.muted = mix(bg, fg, 0.65)
     T.dark = sum(_rgb(bg)) < 380
     T.ok, T.err, T.warn = "#4ec97b", "#ff5555", "#ffaa33"
+
+
+def ensure_intro_video():
+    url_hash = hashlib.sha256(INTRO_VIDEO_URL.encode("utf-8")).hexdigest()
+    try:
+        if os.path.exists(INTRO_VIDEO_PATH) and os.path.getsize(INTRO_VIDEO_PATH) > 0 and os.path.exists(INTRO_VIDEO_META):
+            with open(INTRO_VIDEO_META, encoding="utf-8") as f:
+                if json.load(f).get("url_hash") == url_hash:
+                    return INTRO_VIDEO_PATH
+    except Exception:
+        pass
+    try:
+        os.makedirs(APPDIR, exist_ok=True)
+        req = urllib.request.Request(INTRO_VIDEO_URL, headers={"User-Agent": "QuestRunner"})
+        data = urllib.request.urlopen(req, timeout=25).read()
+        if len(data) < 1024:
+            return INTRO_VIDEO_PATH if os.path.exists(INTRO_VIDEO_PATH) else None
+        tmp = INTRO_VIDEO_PATH + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, INTRO_VIDEO_PATH)
+        with open(INTRO_VIDEO_META, "w", encoding="utf-8") as f:
+            json.dump({"url_hash": url_hash}, f)
+        return INTRO_VIDEO_PATH
+    except Exception:
+        return INTRO_VIDEO_PATH if os.path.exists(INTRO_VIDEO_PATH) else None
+
+
+def play_intro_video(root, on_done):
+    if not CFG.get("intro_video", True):
+        on_done()
+        return
+
+    video_path = ensure_intro_video()
+    if not video_path or not os.path.exists(video_path):
+        on_done()
+        return
+
+    root.withdraw()
+    root.attributes("-alpha", 0.0)
+
+    win = tk.Toplevel(root)
+    win.title("Quest Runner")
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    win.configure(bg="#000000")
+
+    w, h = 560, 360
+    root.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+
+    stage = tk.Frame(win, bg="#000000", width=w, height=h - 36)
+    stage.pack(fill="both", expand=True)
+    stage.pack_propagate(False)
+
+    bar = tk.Frame(win, bg="#141414", height=36)
+    bar.pack(fill="x")
+    tk.Label(bar, text="qRunner intro", bg="#141414", fg="#aaaaaa", font=("Segoe UI", 9), padx=10).pack(side="left")
+
+    finished = [False]
+    mci_alias = f"qr_intro_{os.getpid()}_{int(time.time() * 1000)}"
+    mci = ctypes.windll.winmm.mciSendStringW
+    mci.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
+    mci.restype = ctypes.c_int
+
+    def stop_mci():
+        try:
+            mci(f"stop {mci_alias}", None, 0, None)
+            mci(f"close {mci_alias}", None, 0, None)
+        except Exception:
+            pass
+
+    def fade_into_app(step=0):
+        steps = 12
+        alpha = min(1.0, (step + 1) / steps)
+        try:
+            root.deiconify()
+            root.attributes("-alpha", alpha)
+            win.attributes("-alpha", max(0.0, 1.0 - alpha))
+        except tk.TclError:
+            return
+        if step + 1 < steps:
+            root.after(28, lambda: fade_into_app(step + 1))
+        else:
+            stop_mci()
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            root.attributes("-alpha", 1.0)
+            on_done()
+
+    def finish_intro():
+        if finished[0]:
+            return
+        finished[0] = True
+        fade_into_app(0)
+
+    tk.Button(bar, text="Skip", command=finish_intro, bg="#262626", fg="#ffffff",
+              relief="flat", padx=10, pady=3, font=("Segoe UI", 9)).pack(side="right", padx=8, pady=4)
+
+    win.update_idletasks()
+    hwnd = stage.winfo_id()
+    rc = mci(f'open "{video_path}" type mpegvideo alias {mci_alias}', None, 0, None)
+    if rc != 0:
+        stop_mci()
+        win.destroy()
+        root.deiconify()
+        root.attributes("-alpha", 1.0)
+        on_done()
+        return
+
+    mci(f"window {mci_alias} handle {hwnd}", None, 0, None)
+    mci(f"put {mci_alias} destination at 0 0 {w} {h - 36}", None, 0, None)
+    rc_play = mci(f"play {mci_alias}", None, 0, None)
+    if rc_play != 0:
+        stop_mci()
+        win.destroy()
+        root.deiconify()
+        root.attributes("-alpha", 1.0)
+        on_done()
+        return
+
+    buf = ctypes.create_unicode_buffer(64)
+    start_ts = time.time()
+
+    def watch_playback():
+        if finished[0]:
+            return
+        status = ""
+        if mci(f"status {mci_alias} mode", buf, 64, None) == 0:
+            status = buf.value.strip().lower()
+        if status in ("stopped", "") and (time.time() - start_ts) > 0.4:
+            finish_intro()
+            return
+        if (time.time() - start_ts) > 60:
+            finish_intro()
+            return
+        win.after(120, watch_playback)
+
+    win.after(250, watch_playback)
 
 
 SCAN_JS = r"""(() => { try {
@@ -377,7 +523,7 @@ Nothing found: accept the quest in Discord first, then click Scan quests.
 Discord Phoenix, the new client, is not supported. Use the classic client.
 
 ## Settings
-View > Settings: built-in presets, saved custom themes (themes.json), font, queue height, Discord version (Auto picks the one you have installed) and the debug port.
+View > Settings: built-in presets, saved custom themes (themes.json), intro video toggle, font, queue height, Discord version (Auto picks the one you have installed) and the debug port.
 
 ## Notice
 This tool automates Discord quests, which Discord's Terms of Service do not allow. Your account could be limited or banned. Use it at your own risk.
@@ -1073,6 +1219,7 @@ class App:
             port=tk.IntVar(value=CFG["port"]),
             variant=tk.StringVar(value=CFG["variant"]),
             auto_run=tk.BooleanVar(value=CFG["auto_run"]),
+            intro_video=tk.BooleanVar(value=CFG.get("intro_video", True)),
             topmost=tk.BooleanVar(value=CFG["topmost"]),
             browser=tk.StringVar(value=CFG["browser"]),
             browser_port=tk.IntVar(value=CFG["browser_port"]),
@@ -1203,9 +1350,12 @@ class App:
         tk.Checkbutton(d, text="Auto-run accepted quests", variable=v["auto_run"], bg=T.bg, fg=T.fg,
                        selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
                        bd=0, highlightthickness=0).grid(row=chk_row, column=0, columnspan=2, sticky="w", **pad)
-        tk.Checkbutton(d, text="Always on top", variable=v["topmost"], bg=T.bg, fg=T.fg,
+        tk.Checkbutton(d, text="Play intro video on startup", variable=v["intro_video"], bg=T.bg, fg=T.fg,
                        selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
                        bd=0, highlightthickness=0).grid(row=chk_row + 1, column=0, columnspan=2, sticky="w", **pad)
+        tk.Checkbutton(d, text="Always on top", variable=v["topmost"], bg=T.bg, fg=T.fg,
+                       selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
+                       bd=0, highlightthickness=0).grid(row=chk_row + 2, column=0, columnspan=2, sticky="w", **pad)
 
         def apply():
             c_bg = v["custom_bg"].get().strip().lower()
@@ -1226,6 +1376,7 @@ class App:
                     port=int(v["port"].get()),
                     variant=v["variant"].get(),
                     auto_run=bool(v["auto_run"].get()),
+                    intro_video=bool(v["intro_video"].get()),
                     topmost=bool(v["topmost"].get()),
                     browser=v["browser"].get(),
                     browser_port=int(v["browser_port"].get()),
@@ -1251,7 +1402,7 @@ class App:
             d.destroy()
 
         bf = tk.Frame(d, bg=T.bg)
-        bf.grid(row=chk_row + 2, column=0, columnspan=2, pady=(12, 4))
+        bf.grid(row=chk_row + 3, column=0, columnspan=2, pady=(12, 4))
         tk.Button(bf, text="Apply", width=9, command=apply, bg=T.accent, fg="#ffffff", relief="flat").pack(side="left", padx=4)
         tk.Button(bf, text="Reset", width=9, command=reset_defaults, bg=T.btn, fg=T.fg, relief="flat").pack(side="left", padx=4)
         tk.Button(bf, text="Close", width=9, command=d.destroy, bg=T.btn, fg=T.fg, relief="flat").pack(side="left", padx=4)
@@ -1269,7 +1420,11 @@ if __name__ == "__main__":
             pass
         root = tk.Tk()
         root.report_callback_exception = lambda *a: show_error("".join(traceback.format_exception(*a)))
-        App(root)
+
+        def start_qrunner():
+            App(root)
+
+        play_intro_video(root, start_qrunner)
         root.mainloop()
     except SystemExit:
         raise
