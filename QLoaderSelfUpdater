@@ -1,5 +1,4 @@
-
-import os, sys, re, time, shutil, importlib, importlib.util, subprocess, threading, urllib.request, urllib.parse, ctypes
+import os, sys, re, time, json, shutil, hashlib, importlib, importlib.util, subprocess, threading, urllib.request, urllib.parse, ctypes
 import tkinter as tk
 from tkinter import messagebox
 
@@ -7,11 +6,15 @@ BASE = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/l
 FILES = [("Icon.jpg", "Icon.jpg", False),
          ("la-rama-que-ramifica", "quest_gui.pyw", True),
          ("the Js", "quests.js", True)]
+INTRO_VIDEO_REMOTE = "im bout to.mp4"
 LOADER_VERSION = "1.0.0"
 LOADER_REMOTE = "QLoaderSelfUpdater"
 SELF_PATH = os.path.abspath(__file__)
 HERE = os.path.dirname(SELF_PATH)
-APP_DIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner", "app")
+RUNNER_DIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner")
+APP_DIR = os.path.join(RUNNER_DIR, "app")
+INTRO_VIDEO_DEST = os.path.join(RUNNER_DIR, "intro_video.mp4")
+INTRO_VIDEO_META = os.path.join(RUNNER_DIR, "intro_video.json")
 ICON_SRC = os.path.join(APP_DIR, "Icon.jpg")
 ICON_ICO = os.path.join(APP_DIR, "icon.ico")
 CUSTOM_EXTS = ("gif", "webp", "png", "jpg", "jpeg")
@@ -222,6 +225,8 @@ def valid(name, data):
         return b"webpackChunkdiscord_app" in data
     if name.lower().endswith(".jpg"):
         return data[:2] == b"\xff\xd8"
+    if name.lower().endswith(".mp4"):
+        return len(data) >= 1024
     return True
 
 
@@ -269,20 +274,40 @@ def set_win_icon(root, ico):
         pass
 
 
-def download_file(remote, name, required, notes, problems):
-    path = os.path.join(APP_DIR, name)
+def download_to(remote, dest_path, required, notes, problems):
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     try:
-        data = fetch(remote)
-        if not valid(name, data):
+        data = fetch(remote, timeout=30)
+        if not valid(os.path.basename(dest_path), data):
             raise ValueError("downloaded file looks wrong")
-        with open(path + ".tmp", "wb") as f:
+        tmp = dest_path + ".tmp"
+        with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(path + ".tmp", path)
+        os.replace(tmp, dest_path)
         return True
     except Exception as e:
         if required:
-            (notes if os.path.exists(path) else problems).append(f"{name}: {e}")
+            (notes if os.path.exists(dest_path) else problems).append(f"{os.path.basename(dest_path)}: {e}")
         return False
+
+
+def install_intro_video(notes, problems):
+    url_hash = hashlib.sha256((BASE + INTRO_VIDEO_REMOTE).encode("utf-8")).hexdigest()
+    try:
+        if os.path.exists(INTRO_VIDEO_DEST) and os.path.getsize(INTRO_VIDEO_DEST) > 0 and os.path.exists(INTRO_VIDEO_META):
+            with open(INTRO_VIDEO_META, encoding="utf-8") as f:
+                if json.load(f).get("url_hash") == url_hash:
+                    return True
+    except Exception:
+        pass
+    ok = download_to(INTRO_VIDEO_REMOTE, INTRO_VIDEO_DEST, False, notes, problems)
+    if ok:
+        try:
+            with open(INTRO_VIDEO_META, "w", encoding="utf-8") as f:
+                json.dump({"url_hash": url_hash, "installed_at": int(time.time())}, f)
+        except OSError:
+            pass
+    return ok
 
 
 def worker(st):
@@ -314,19 +339,23 @@ def worker(st):
         # Preload icon before registering the la-rama-que-ramifica update
         icon_remote, icon_name, icon_req = FILES[0]
         st["msg"] = f"Downloading {icon_name}..."
-        download_file(icon_remote, icon_name, icon_req, notes, problems)
+        download_to(icon_remote, os.path.join(APP_DIR, icon_name), icon_req, notes, problems)
         ico_ready = make_ico()
         if ico_ready or os.path.exists(ICON_ICO):
             st["icon_ready"] = True
             st["msg"] = "Icon Loaded!"
-            st["p"] = 0.45
+            st["p"] = 0.4
             time.sleep(0.5)
+
+        st["msg"] = "Installing intro video..."
+        install_intro_video(notes, problems)
+        st["p"] = 0.55
 
         remaining = FILES[1:]
         for i, (remote, name, required) in enumerate(remaining):
             st["msg"] = f"Downloading {name}..."
-            ok = download_file(remote, name, required, notes, problems)
-            st["p"] = 0.45 + 0.5 * (i + 1) / len(remaining)
+            ok = download_to(remote, os.path.join(APP_DIR, name), required, notes, problems)
+            st["p"] = 0.55 + 0.4 * (i + 1) / len(remaining)
             if remote == "la-rama-que-ramifica" and ok and not problems:
                 st["msg"] = "Update Completed!"
                 time.sleep(0.75)
