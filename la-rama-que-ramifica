@@ -1,23 +1,20 @@
-import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time, atexit, uuid
+import ctypes, os, sys, json, copy, subprocess, importlib, traceback, threading, queue, re, time
 import urllib.request
 from types import SimpleNamespace
 
 try:
     import tkinter as tk
-    from tkinter import font as tkfont, ttk, messagebox
+    from tkinter import font as tkfont, ttk, messagebox, colorchooser
 except ImportError:
     sys.exit("tkinter missing: re-run the Python installer -> Modify -> enable 'tcl/tk and IDLE'.")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPDIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner")
-MESSAGE_LOG_PATH = os.path.join(APPDIR, "messages.txt")
 CFG_PATH = os.path.join(APPDIR, "config.json")
 LOG_PATH = os.path.join(APPDIR, "error.log")
 JS_PATH = os.path.join(HERE, "quests.js")
 ICON_PATH = os.path.join(HERE, "icon.ico")
 VERSION = "1.0.0"
-NTFY_BASE = "https://ntfy.sh"
-NTFY_PREFIX = "qr-milo019166"
 dwmapi = ctypes.windll.dwmapi
 user32 = ctypes.windll.user32
 dwmapi.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
@@ -67,14 +64,33 @@ PRESETS = {
     "Midnight": dict(bg="#0d1117", fg="#e6edf3", accent="#58a6ff"),
     "Purple": dict(bg="#1e1b2e", fg="#ffffff", accent="#a78bfa"),
     "Forest": dict(bg="#0f1a14", fg="#e8fff0", accent="#2ecc71"),
+    "Custom": dict(bg="#202020", fg="#ffffff", accent="#5865f2"),
 }
 BROWSER_TASKS = ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ACTIVITY")
 VARIANTS = {"Discord": "Discord", "Canary": "DiscordCanary", "PTB": "DiscordPTB"}
-CFG_DEFAULT = dict(theme="Dark", font="Segoe UI", font_size=10, port=9222, variant="Auto",
-                   topmost=False, geometry="560x600", auto_run=True,
-                   browser="Auto", browser_port=9223, test_mode=False, last_broadcast=None, client_id="", broadcast_transport="")
+CFG_DEFAULT = dict(
+    theme="Dark",
+    custom_bg="#202020",
+    custom_fg="#ffffff",
+    custom_accent="#5865f2",
+    font="Segoe UI",
+    font_size=10,
+    queue_limit=158,
+    port=9222,
+    variant="Auto",
+    topmost=False,
+    geometry="560x600",
+    auto_run=True,
+    browser="Auto",
+    browser_port=9223,
+    test_mode=False,
+)
 CFG = copy.deepcopy(CFG_DEFAULT)
 T = SimpleNamespace()
+
+
+def is_hex_color(val):
+    return isinstance(val, str) and bool(re.fullmatch(r"#[0-9a-fA-F]{6}", val.strip()))
 
 
 def load_cfg():
@@ -106,8 +122,14 @@ def mix(a, b, t):
 
 
 def apply_theme():
-    base = PRESETS.get(CFG["theme"], PRESETS["Dark"])
-    bg, fg, ac = base["bg"], base["fg"], base["accent"]
+    theme_name = CFG["theme"] if CFG["theme"] in PRESETS else "Dark"
+    if theme_name == "Custom":
+        bg = CFG["custom_bg"] if is_hex_color(CFG["custom_bg"]) else "#202020"
+        fg = CFG["custom_fg"] if is_hex_color(CFG["custom_fg"]) else "#ffffff"
+        ac = CFG["custom_accent"] if is_hex_color(CFG["custom_accent"]) else "#5865f2"
+    else:
+        base = PRESETS[theme_name]
+        bg, fg, ac = base["bg"], base["fg"], base["accent"]
     T.bg, T.fg, T.accent = bg, fg, ac
     T.bg2 = mix(bg, fg, 0.06)
     T.foot = mix(bg, "#000000", 0.15)
@@ -157,49 +179,6 @@ def port_up(port):
         return True
     except Exception:
         return False
-
-
-def check_broadcast(out):
-    try:
-        my_id = CFG.get("client_id") or "unknown"
-        topics = f"{NTFY_PREFIX}-all,{NTFY_PREFIX}-{my_id}"
-        old_max = CFG.get("last_broadcast")
-        since = "all" if old_max is None else str(int(old_max))
-        url = f"{NTFY_BASE}/{topics}/json?poll=1&since={since}"
-        req = urllib.request.Request(url, headers={"User-Agent": "QuestRunner"})
-        raw = urllib.request.urlopen(req, timeout=10).read().decode("utf-8")
-        new_max = old_max if isinstance(old_max, (int, float)) else 0
-        items = []
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except Exception:
-                continue
-            if msg.get("event") != "message":
-                continue
-            t = msg.get("time", 0)
-            if not isinstance(t, (int, float)):
-                continue
-            new_max = max(new_max, t)
-            text = str(msg.get("message", "")).strip()
-            if old_max is not None and t > old_max and text:
-                items.append({"id": t, "title": str(msg.get("title", "")).strip() or "Quest Runner", "text": text})
-        out.put(("broadcast", {"new_max": new_max, "items": items, "first_ever": old_max is None}))
-    except Exception:
-        pass
-
-
-def log_message(direction, title, text):
-    try:
-        os.makedirs(APPDIR, exist_ok=True)
-        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {direction}: {title} - {text}".replace("\n", " ")
-        with open(MESSAGE_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
 
 
 class CDP:
@@ -359,7 +338,7 @@ Nothing found: accept the quest in Discord first, then click Scan quests.
 Discord Phoenix, the new client, is not supported. Use the classic client.
 
 ## Settings
-View > Settings: theme, font, Discord version (Auto picks the one you have installed) and the debug port.
+View > Settings: presets, custom colors, font, queue height, Discord version (Auto picks the one you have installed) and the debug port.
 
 ## Notice
 This tool automates Discord quests, which Discord's Terms of Service do not allow. Your account could be limited or banned. Use it at your own risk.
@@ -396,7 +375,6 @@ class App:
         self.poll()
         self.tick()
         self.root.after(4000, self.auto_tick)
-        self.root.after(1500, self.broadcast_tick)
         self.root.bind_all("<Control-Shift-T>", lambda e: self.toggle_test())
         self.root.bind_all("<Control-Shift-t>", lambda e: self.toggle_test())
 
@@ -419,7 +397,6 @@ class App:
         for text, tag in self.lines:
             self._insert(text, tag)
 
-
     def build(self):
         root = self.root
         self.apply_window()
@@ -432,13 +409,23 @@ class App:
         bar = tk.Frame(root, bg=T.bg2)
         bar.pack(fill="x")
         menus = {
-            "Command": [("Launch Discord (debug port)", self.launch), *([("Launch Browser (debug port)", self.launch_browser)] if CFG["test_mode"] else []),
-                        ("Scan quests", self.scan),
-                        ("Start", self.start), ("Stop (reload Discord)", self.stop),
-                        ("Clear log", self.clear_log)],
-            "View": [("Settings...", self.open_settings), ("Open quests.js", self.open_js),
-                     ("Open config folder", self.open_cfg_dir)],
-            "Help": [("Instructions", self.open_help), ("About", lambda: messagebox.showinfo("About", f"Quest Runner v{VERSION}"))],
+            "Command": [
+                ("Launch Discord (debug port)", self.launch),
+                *( [("Launch Browser (debug port)", self.launch_browser)] if CFG["test_mode"] else [] ),
+                ("Scan quests", self.scan),
+                ("Start", self.start),
+                ("Stop (reload Discord)", self.stop),
+                ("Clear log", self.clear_log),
+            ],
+            "View": [
+                ("Settings...", self.open_settings),
+                ("Open quests.js", self.open_js),
+                ("Open config folder", self.open_cfg_dir),
+            ],
+            "Help": [
+                ("Instructions", self.open_help),
+                ("About", lambda: messagebox.showinfo("About", f"Quest Runner v{VERSION}")),
+            ],
         }
         for name, items in menus.items():
             lbl = tk.Label(bar, text=name, bg=T.bg2, fg=T.fg, font=self.norm, padx=8, pady=4)
@@ -465,8 +452,11 @@ class App:
         btns = tk.Frame(root, bg=T.bg)
         btns.pack(fill="x", padx=12, pady=6)
         self.buttons = {}
-        for key, text, cmd in (("launch", "Launch Discord", self.launch), *([("browser", "Launch Browser", self.launch_browser)] if CFG["test_mode"] else []), ("scan", "Scan quests", self.scan),
-                               ("start", "Start", self.start), ("stop", "Stop", self.stop)):
+        btn_specs = [("launch", "Launch Discord", self.launch)]
+        if CFG["test_mode"]:
+            btn_specs.append(("browser", "Launch Browser", self.launch_browser))
+        btn_specs += [("scan", "Scan quests", self.scan), ("start", "Start", self.start), ("stop", "Stop", self.stop)]
+        for key, text, cmd in btn_specs:
             b = tk.Button(btns, text=text, command=cmd, bg=T.accent if key == "start" else T.btn,
                           fg="#ffffff" if key == "start" else T.fg, relief="flat",
                           activebackground=T.btn_act, activeforeground=T.fg, font=self.norm, padx=9, pady=5)
@@ -519,7 +509,6 @@ class App:
             m.add_command(label=t, command=c)
         m.tk_popup(widget.winfo_rootx(), widget.winfo_rooty() + widget.winfo_height())
 
-
     def _insert(self, text, tag):
         self.txt.configure(state="normal")
         self.txt.insert("end", text + "\n", tag)
@@ -562,8 +551,10 @@ class App:
 
     def tick(self):
         box = []
-        threading.Thread(target=lambda: box.append((port_up(CFG["port"]), (port_up(CFG["browser_port"]) if CFG["test_mode"] else False))),
-                         daemon=True).start()
+        threading.Thread(
+            target=lambda: box.append((port_up(CFG["port"]), (port_up(CFG["browser_port"]) if CFG["test_mode"] else False))),
+            daemon=True,
+        ).start()
 
         def show():
             if not box:
@@ -591,7 +582,6 @@ class App:
         if self.br_up:
             return CFG["browser_port"]
         return CFG["port"]
-
 
     def connect(self):
         if self.cdp and self.cdp.alive:
@@ -624,9 +614,6 @@ class App:
         try:
             while True:
                 kind, m = self.q.get_nowait()
-                if kind == "broadcast":
-                    self.on_broadcast(m)
-                    continue
                 if kind == "cdp":
                     self.connecting = False
                     if m is not None:
@@ -673,7 +660,6 @@ class App:
             self.set_running(False)
         else:
             self.log(text)
-
 
     def launch(self):
         if self.busy:
@@ -771,7 +757,7 @@ class App:
                      anchor="w").pack(side="left", fill="x", expand=True)
         inner.update_idletasks()
         need = inner.winfo_reqheight()
-        limit = 158
+        limit = max(60, int(CFG.get("queue_limit", 158)))
         self.q_cv.configure(height=min(max(need, 24), limit), scrollregion=(0, 0, 0, need))
         if need > limit:
             self.q_sb.grid()
@@ -828,48 +814,6 @@ class App:
             else:
                 t.insert("end", line + "\n")
         t.configure(state="disabled")
-
-    def on_broadcast(self, data):
-        CFG["last_broadcast"] = data["new_max"]
-        save_cfg()
-        if data["first_ever"]:
-            return
-        for item in data["items"]:
-            log_message("RECEIVED", item["title"], item["text"])
-            self.show_toast(item["title"], item["text"])
-
-    def show_toast(self, title, text):
-        if not hasattr(self, "_toast_stack"):
-            self._toast_stack = []
-        d = tk.Toplevel(self.root)
-        d.overrideredirect(True)
-        d.attributes("-topmost", True)
-        d.configure(bg=T.accent)
-        outer = tk.Frame(d, bg=T.bg2, padx=1, pady=1)
-        outer.pack(fill="both", expand=True, padx=2, pady=2)
-        tk.Label(outer, text=title, bg=T.bg2, fg=T.accent, font=self.bold, anchor="w",
-                 padx=12, wraplength=280, justify="left").pack(fill="x", pady=(10, 2))
-        tk.Label(outer, text=text, bg=T.bg2, fg=T.fg, font=self.small, anchor="w",
-                 padx=12, wraplength=280, justify="left").pack(fill="x", pady=(0, 10))
-        d.update_idletasks()
-        sw, sh = d.winfo_screenwidth(), d.winfo_screenheight()
-        w, h = d.winfo_reqwidth(), d.winfo_reqheight()
-        stack_offset = sum(t[1] + 8 for t in self._toast_stack if t[0].winfo_exists())
-        d.geometry(f"{w}x{h}+{sw - w - 20}+{sh - h - 60 - stack_offset}")
-        self._toast_stack.append((d, h))
-
-        def close():
-            self._toast_stack[:] = [t for t in self._toast_stack if t[0] is not d]
-            if d.winfo_exists():
-                d.destroy()
-
-        for w_ in (d, outer, *outer.winfo_children()):
-            w_.bind("<Button-1>", lambda e: close())
-        d.after(9000, close)
-
-    def broadcast_tick(self):
-        threading.Thread(target=check_broadcast, args=(self.q,), daemon=True).start()
-        self.root.after(90000, self.broadcast_tick)
 
     def toggle_auto(self):
         CFG["auto_run"] = bool(self.auto_var.get())
@@ -1067,65 +1011,144 @@ class App:
             if self.cdp:
                 self.cdp.close()
         finally:
-            try:
-                if os.path.exists(MESSAGE_LOG_PATH):
-                    os.remove(MESSAGE_LOG_PATH)
-            except OSError:
-                pass
             self.root.destroy()
-
 
     def open_settings(self):
         d = tk.Toplevel(self.root)
         d.title("Settings")
         d.resizable(False, False)
         d.transient(self.root)
-        pad = dict(padx=8, pady=4)
-        v = dict(theme=tk.StringVar(value=CFG["theme"]), font=tk.StringVar(value=CFG["font"]),
-                 font_size=tk.IntVar(value=CFG["font_size"]), port=tk.IntVar(value=CFG["port"]),
-                 variant=tk.StringVar(value=CFG["variant"]), topmost=tk.BooleanVar(value=CFG["topmost"]),
-                 browser=tk.StringVar(value=CFG["browser"]), browser_port=tk.IntVar(value=CFG["browser_port"]))
-        rows = [("Theme", ttk.Combobox(d, textvariable=v["theme"], values=list(PRESETS), state="readonly", width=16)),
-                ("Font", ttk.Combobox(d, textvariable=v["font"], values=sorted(set(tkfont.families())), width=20)),
-                ("Font size", tk.Spinbox(d, from_=8, to=20, textvariable=v["font_size"], width=5)),
-                ("Discord version", ttk.Combobox(d, textvariable=v["variant"], values=["Auto"] + list(VARIANTS),
-                                                 state="readonly", width=16)),
-                ("Debug port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["port"], width=7)),
-                ("Browser", ttk.Combobox(d, textvariable=v["browser"], values=["Auto", "Chrome", "Edge"],
-                                         state="readonly", width=16)),
-                ("Browser port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["browser_port"], width=7))]
-        id_row = tk.Frame(d)
-        tk.Label(id_row, text=CFG["client_id"]).pack(side="left")
-        tk.Button(id_row, text="Copy", command=lambda: (d.clipboard_clear(),
-                  d.clipboard_append(CFG["client_id"]))).pack(side="left", padx=(6, 0))
-        rows = rows + [("Your ID", id_row)]
+        d.configure(bg=T.bg, padx=10, pady=8)
+        if os.path.exists(ICON_PATH):
+            set_win_icon(d, ICON_PATH)
+
+        pad = dict(padx=6, pady=4)
+        v = dict(
+            theme=tk.StringVar(value=CFG["theme"]),
+            custom_bg=tk.StringVar(value=CFG["custom_bg"]),
+            custom_fg=tk.StringVar(value=CFG["custom_fg"]),
+            custom_accent=tk.StringVar(value=CFG["custom_accent"]),
+            font=tk.StringVar(value=CFG["font"]),
+            font_size=tk.IntVar(value=CFG["font_size"]),
+            queue_limit=tk.IntVar(value=CFG["queue_limit"]),
+            port=tk.IntVar(value=CFG["port"]),
+            variant=tk.StringVar(value=CFG["variant"]),
+            auto_run=tk.BooleanVar(value=CFG["auto_run"]),
+            topmost=tk.BooleanVar(value=CFG["topmost"]),
+            browser=tk.StringVar(value=CFG["browser"]),
+            browser_port=tk.IntVar(value=CFG["browser_port"]),
+        )
+
+        def make_color_row(var_key):
+            row = tk.Frame(d, bg=T.bg)
+            ent = tk.Entry(row, textvariable=v[var_key], width=10, bg=T.entry, fg=T.fg,
+                           insertbackground=T.fg, relief="flat")
+            ent.pack(side="left")
+            swatch = tk.Label(row, text="  ", bg=v[var_key].get() if is_hex_color(v[var_key].get()) else T.accent,
+                              relief="solid", bd=1)
+            swatch.pack(side="left", padx=(6, 4))
+
+            def pick():
+                initial = v[var_key].get() if is_hex_color(v[var_key].get()) else T.accent
+                _, chosen = colorchooser.askcolor(color=initial, parent=d)
+                if chosen:
+                    v[var_key].set(chosen.lower())
+                    v["theme"].set("Custom")
+                    swatch.configure(bg=chosen)
+
+            def sync(*_):
+                val = v[var_key].get().strip()
+                if is_hex_color(val):
+                    swatch.configure(bg=val)
+
+            v[var_key].trace_add("write", sync)
+            tk.Button(row, text="Pick", command=pick, bg=T.btn, fg=T.fg, relief="flat", padx=6).pack(side="left")
+            return row
+
+        rows = [
+            ("Theme", ttk.Combobox(d, textvariable=v["theme"], values=list(PRESETS), state="readonly", width=18)),
+            ("Custom BG", make_color_row("custom_bg")),
+            ("Custom FG", make_color_row("custom_fg")),
+            ("Accent", make_color_row("custom_accent")),
+            ("Font", ttk.Combobox(d, textvariable=v["font"], values=sorted(set(tkfont.families())), width=20)),
+            ("Font size", tk.Spinbox(d, from_=8, to=20, textvariable=v["font_size"], width=6,
+                                    bg=T.entry, fg=T.fg, relief="flat")),
+            ("Queue height", tk.Spinbox(d, from_=60, to=400, increment=10, textvariable=v["queue_limit"], width=6,
+                                        bg=T.entry, fg=T.fg, relief="flat")),
+            ("Discord version", ttk.Combobox(d, textvariable=v["variant"], values=["Auto"] + list(VARIANTS),
+                                             state="readonly", width=18)),
+            ("Debug port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["port"], width=8,
+                                    bg=T.entry, fg=T.fg, relief="flat")),
+            ("Browser", ttk.Combobox(d, textvariable=v["browser"], values=["Auto", "Chrome", "Edge"],
+                                     state="readonly", width=18)),
+            ("Browser port", tk.Spinbox(d, from_=1024, to=65535, textvariable=v["browser_port"], width=8,
+                                        bg=T.entry, fg=T.fg, relief="flat")),
+        ]
         if not CFG["test_mode"]:
-            for _, w in rows[-3:]:
+            for _, w in rows[-2:]:
                 w.destroy()
-            rows = rows[:-3]
+            rows = rows[:-2]
+
         for r, (t, w) in enumerate(rows):
-            tk.Label(d, text=t, anchor="w").grid(row=r, column=0, sticky="w", **pad)
+            tk.Label(d, text=t, anchor="w", bg=T.bg, fg=T.fg).grid(row=r, column=0, sticky="w", **pad)
             w.grid(row=r, column=1, sticky="w", **pad)
-        tk.Checkbutton(d, text="Always on top", variable=v["topmost"]).grid(
-            row=len(rows), column=0, columnspan=2, sticky="w", **pad)
+
+        chk_row = len(rows)
+        tk.Checkbutton(d, text="Auto-run accepted quests", variable=v["auto_run"], bg=T.bg, fg=T.fg,
+                       selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
+                       bd=0, highlightthickness=0).grid(row=chk_row, column=0, columnspan=2, sticky="w", **pad)
+        tk.Checkbutton(d, text="Always on top", variable=v["topmost"], bg=T.bg, fg=T.fg,
+                       selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
+                       bd=0, highlightthickness=0).grid(row=chk_row + 1, column=0, columnspan=2, sticky="w", **pad)
 
         def apply():
+            c_bg = v["custom_bg"].get().strip()
+            c_fg = v["custom_fg"].get().strip()
+            c_ac = v["custom_accent"].get().strip()
+            if not all(is_hex_color(c) for c in (c_bg, c_fg, c_ac)):
+                messagebox.showerror("Settings", "Custom colors must be #RRGGBB hex codes.", parent=d)
+                return
             try:
-                CFG.update(theme=v["theme"].get(), font=v["font"].get() or "Segoe UI",
-                           font_size=int(v["font_size"].get()), port=int(v["port"].get()),
-                           variant=v["variant"].get(), topmost=bool(v["topmost"].get()),
-                           browser=v["browser"].get(), browser_port=int(v["browser_port"].get()))
+                CFG.update(
+                    theme=v["theme"].get(),
+                    custom_bg=c_bg,
+                    custom_fg=c_fg,
+                    custom_accent=c_ac,
+                    font=v["font"].get() or "Segoe UI",
+                    font_size=int(v["font_size"].get()),
+                    queue_limit=int(v["queue_limit"].get()),
+                    port=int(v["port"].get()),
+                    variant=v["variant"].get(),
+                    auto_run=bool(v["auto_run"].get()),
+                    topmost=bool(v["topmost"].get()),
+                    browser=v["browser"].get(),
+                    browser_port=int(v["browser_port"].get()),
+                )
             except (tk.TclError, ValueError):
                 messagebox.showerror("Settings", "Invalid number.", parent=d)
                 return
+            self.auto_paused = False
             apply_theme()
             save_cfg()
             self.rebuild()
+            d.destroy()
+            self.open_settings()
 
-        bf = tk.Frame(d)
-        bf.grid(row=len(rows) + 1, column=0, columnspan=2, pady=10)
-        tk.Button(bf, text="Apply", width=9, command=apply).pack(side="left", padx=4)
-        tk.Button(bf, text="Close", width=9, command=d.destroy).pack(side="left", padx=4)
+        def reset_defaults():
+            for k, val in CFG_DEFAULT.items():
+                if k != "test_mode":
+                    CFG[k] = copy.deepcopy(val)
+            self.auto_paused = False
+            apply_theme()
+            save_cfg()
+            self.rebuild()
+            d.destroy()
+
+        bf = tk.Frame(d, bg=T.bg)
+        bf.grid(row=chk_row + 2, column=0, columnspan=2, pady=(12, 4))
+        tk.Button(bf, text="Apply", width=9, command=apply, bg=T.accent, fg="#ffffff", relief="flat").pack(side="left", padx=4)
+        tk.Button(bf, text="Reset", width=9, command=reset_defaults, bg=T.btn, fg=T.fg, relief="flat").pack(side="left", padx=4)
+        tk.Button(bf, text="Close", width=9, command=d.destroy, bg=T.btn, fg=T.fg, relief="flat").pack(side="left", padx=4)
 
 
 if __name__ == "__main__":
@@ -1133,19 +1156,6 @@ if __name__ == "__main__":
         ensure_deps()
         load_cfg()
         apply_theme()
-        try:
-            if os.path.exists(MESSAGE_LOG_PATH):
-                os.remove(MESSAGE_LOG_PATH)
-        except OSError:
-            pass
-        atexit.register(lambda: os.path.exists(MESSAGE_LOG_PATH) and os.remove(MESSAGE_LOG_PATH))
-        if not CFG.get("client_id"):
-            CFG["client_id"] = uuid.uuid4().hex[:8]
-            save_cfg()
-        if CFG.get("broadcast_transport") != "ntfy":
-            CFG["broadcast_transport"] = "ntfy"
-            CFG["last_broadcast"] = None
-            save_cfg()
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("QuestRunner.App")
         except Exception:
