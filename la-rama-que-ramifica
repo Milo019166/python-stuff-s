@@ -254,13 +254,9 @@ def _fit_box(src_w, src_h, dst_w, dst_h):
     return nw, nh, (dst_w - nw) // 2, (dst_h - nh) // 2
 
 
+
 def play_intro_video(root, on_done):
     if not CFG.get("intro_video", True):
-        on_done()
-        return
-
-    gif_path, mp3_path = install_intro_assets(force=False)
-    if not gif_path and not mp3_path:
         on_done()
         return
 
@@ -276,46 +272,66 @@ def play_intro_video(root, on_done):
     w, h = 560, 360
     stage_h = h - 36
     sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-    win.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+    win.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
 
-    canvas = tk.Canvas(win, bg="#000000", width=w, height=stage_h, highlightthickness=0)
+    canvas = tk.Canvas(
+        win, bg="#000000", width=w,
+        height=stage_h, highlightthickness=0
+    )
     canvas.pack(fill="both", expand=True)
-    img_id = canvas.create_image(w // 2, stage_h // 2, anchor="center")
+
+    img_id = canvas.create_image(
+        w // 2, stage_h // 2, anchor="center"
+    )
 
     bar = tk.Frame(win, bg="#141414", height=36)
     bar.pack(fill="x")
-    tk.Label(bar, text="qRunner intro", bg="#141414", fg="#aaaaaa",
-             font=("Segoe UI", 9), padx=10).pack(side="left")
+
+    status_lbl = tk.Label(
+        bar, text="Loading intro...",
+        bg="#141414", fg="#aaaaaa",
+        font=("Segoe UI", 9), padx=10
+    )
+    status_lbl.pack(side="left")
 
     finished = [False]
     audio_active = [False]
+    audio_open = [False]
     frames = []
     holder = {"photo": None}
+    state = {"idx": 0, "loops": 0}
 
     mci_alias = f"qr_intro_{os.getpid()}_{int(time.time() * 1000)}"
     mci = ctypes.windll.winmm.mciSendStringW
-    mci.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
+    mci.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_wchar_p,
+        ctypes.c_uint, ctypes.c_void_p
+    ]
     mci.restype = ctypes.c_int
 
+    mp3_path_holder = [None]
+
     def stop_audio():
-        if not audio_active[0]:
-            return
-        audio_active[0] = False
-        try:
-            mci(f"stop {mci_alias}", None, 0, None)
-            mci(f"close {mci_alias}", None, 0, None)
-        except Exception:
-            pass
+        if audio_open[0]:
+            audio_open[0] = False
+            audio_active[0] = False
+            try:
+                mci(f"stop {mci_alias}", None, 0, None)
+                mci(f"close {mci_alias}", None, 0, None)
+            except Exception:
+                pass
 
     def fade_into_app(step=0):
         steps = 14
         alpha = min(1.0, (step + 1) / steps)
+
         try:
             root.deiconify()
             root.attributes("-alpha", alpha)
             win.attributes("-alpha", max(0.0, 1.0 - alpha))
         except tk.TclError:
             return
+
         if step + 1 < steps:
             root.after(28, lambda: fade_into_app(step + 1))
         else:
@@ -324,85 +340,226 @@ def play_intro_video(root, on_done):
                 win.destroy()
             except tk.TclError:
                 pass
+
             root.attributes("-alpha", 1.0)
             on_done()
 
     def finish_intro():
         if finished[0]:
             return
+
         finished[0] = True
+        stop_audio()
         fade_into_app(0)
 
-    tk.Button(bar, text="Skip", command=finish_intro, bg="#262626", fg="#ffffff",
-              relief="flat", padx=10, pady=3, font=("Segoe UI", 9)).pack(side="right", padx=8, pady=4)
-
-    if mp3_path and os.path.exists(mp3_path):
-        safe_mp3 = short_path(mp3_path)
-        if mci(f'open "{safe_mp3}" type mpegvideo alias {mci_alias}', None, 0, None) == 0:
-            if mci(f"play {mci_alias}", None, 0, None) == 0:
-                audio_active[0] = True
-            else:
-                mci(f"close {mci_alias}", None, 0, None)
-
-    if gif_path and os.path.exists(gif_path):
-        try:
-            if importlib.util.find_spec("PIL") is not None:
-                from PIL import Image, ImageTk, ImageSequence
-                im = Image.open(gif_path)
-                for frame in ImageSequence.Iterator(im):
-                    rgba = frame.convert("RGBA")
-                    scale = min(w / max(1, rgba.width), stage_h / max(1, rgba.height))
-                    size = (max(1, int(rgba.width * scale)), max(1, int(rgba.height * scale)))
-                    if rgba.size != size:
-                        rgba = rgba.resize(size, Image.Resampling.LANCZOS)
-                    delay = max(20, int(frame.info.get("duration", im.info.get("duration", 80)) or 80))
-                    frames.append((ImageTk.PhotoImage(rgba), delay))
-        except Exception:
-            frames = []
-
-        if not frames:
-            idx = 0
-            while True:
-                try:
-                    photo = tk.PhotoImage(file=gif_path, format=f"gif -index {idx}")
-                    frames.append((photo, 80))
-                    idx += 1
-                except tk.TclError:
-                    break
-
-    state = {"idx": 0, "loops": 0}
+    tk.Button(
+        bar, text="Skip", command=finish_intro,
+        bg="#262626", fg="#ffffff",
+        relief="flat", padx=10, pady=3,
+        font=("Segoe UI", 9)
+    ).pack(side="right", padx=8, pady=4)
 
     def audio_stopped():
         if not audio_active[0]:
             return True
+
         buf = ctypes.create_unicode_buffer(64)
-        if mci(f"status {mci_alias} mode", buf, 64, None) == 0:
+
+        if mci(
+            f"status {mci_alias} mode",
+            buf, 64, None
+        ) == 0:
             return buf.value.strip().lower() in ("stopped", "")
+
         return True
+
+    def start_audio():
+        if finished[0]:
+            return
+
+        mp3_path = mp3_path_holder[0]
+
+        if not mp3_path or not os.path.exists(mp3_path):
+            return
+
+        safe_mp3 = short_path(mp3_path)
+
+        try:
+            result = mci(
+                f'open "{safe_mp3}" type mpegvideo alias {mci_alias}',
+                None, 0, None
+            )
+
+            if result == 0:
+                audio_open[0] = True
+
+                if mci(
+                    f"play {mci_alias}",
+                    None, 0, None
+                ) == 0:
+                    audio_active[0] = True
+                else:
+                    stop_audio()
+
+        except Exception:
+            stop_audio()
 
     def step_gif():
         if finished[0]:
             return
+
         if not frames:
             if audio_stopped():
                 finish_intro()
                 return
+
             win.after(100, step_gif)
             return
 
         photo, delay = frames[state["idx"]]
+
         holder["photo"] = photo
         canvas.itemconfigure(img_id, image=photo)
+
         state["idx"] += 1
+
         if state["idx"] >= len(frames):
             state["idx"] = 0
             state["loops"] += 1
-            if audio_stopped() or (not audio_active[0] and state["loops"] >= 1):
+
+            if audio_stopped():
                 win.after(delay, finish_intro)
                 return
+
         win.after(delay, step_gif)
 
-    step_gif()
+    def prepare_gif(gif_path, mp3_path):
+        if finished[0]:
+            return
+
+        mp3_path_holder[0] = mp3_path
+
+        if gif_path and os.path.exists(gif_path):
+            try:
+                if importlib.util.find_spec("PIL") is not None:
+                    from PIL import Image, ImageTk, ImageSequence
+
+                    im = Image.open(gif_path)
+
+                    for frame in ImageSequence.Iterator(im):
+                        if finished[0]:
+                            return
+
+                        rgba = frame.convert("RGBA")
+
+                        scale = min(
+                            w / max(1, rgba.width),
+                            stage_h / max(1, rgba.height)
+                        )
+
+                        size = (
+                            max(1, int(rgba.width * scale)),
+                            max(1, int(rgba.height * scale))
+                        )
+
+                        if rgba.size != size:
+                            rgba = rgba.resize(
+                                size, Image.Resampling.LANCZOS
+                            )
+
+                        delay = max(
+                            20,
+                            int(
+                                frame.info.get(
+                                    "duration",
+                                    im.info.get("duration", 80)
+                                ) or 80
+                            )
+                        )
+
+                        frames.append(
+                            (ImageTk.PhotoImage(rgba), delay)
+                        )
+
+            except Exception:
+                frames.clear()
+
+            if not frames:
+                idx = 0
+
+                while True:
+                    try:
+                        photo = tk.PhotoImage(
+                            file=gif_path,
+                            format=f"gif -index {idx}"
+                        )
+                        frames.append((photo, 80))
+                        idx += 1
+                    except tk.TclError:
+                        break
+
+        if finished[0]:
+            return
+
+        status_lbl.configure(text="qRunner intro")
+
+        if frames:
+            photo, delay = frames[0]
+            holder["photo"] = photo
+            canvas.itemconfigure(img_id, image=photo)
+
+            state["idx"] = 1 if len(frames) > 1 else 0
+
+            win.update_idletasks()
+
+            # Show the first frame before starting the audio.
+            win.after(100, start_audio)
+            win.after(delay, step_gif)
+
+        elif mp3_path_holder[0]:
+            # Audio-only fallback.
+            start_audio()
+            win.after(200, step_gif)
+
+        else:
+            finish_intro()
+
+    def assets_loaded(result):
+        if finished[0]:
+            return
+
+        try:
+            gif_path, mp3_path = result
+        except Exception:
+            finish_intro()
+            return
+
+        if not gif_path and not mp3_path:
+            finish_intro()
+            return
+
+        prepare_gif(gif_path, mp3_path)
+
+    def load_assets():
+        try:
+            result = install_intro_assets(force=False)
+        except Exception:
+            result = (None, None)
+
+        try:
+            root.after(
+                0,
+                lambda result=result: assets_loaded(result)
+            )
+        except tk.TclError:
+            pass
+
+    # Download both assets without blocking the intro window.
+    threading.Thread(
+        target=load_assets,
+        daemon=True
+    ).start()
+
 
 
 SCAN_JS = r"""(() => { try {
