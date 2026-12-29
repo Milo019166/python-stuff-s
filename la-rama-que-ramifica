@@ -15,9 +15,11 @@ THEMES_PATH = os.path.join(APPDIR, "themes.json")
 LOG_PATH = os.path.join(APPDIR, "error.log")
 JS_PATH = os.path.join(HERE, "quests.js")
 ICON_PATH = os.path.join(HERE, "icon.ico")
-INTRO_VIDEO_URL = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/la-rama-que-ramifica/im%20bout%20to.mp4"
-INTRO_VIDEO_PATH = os.path.join(APPDIR, "intro_video.mp4")
-INTRO_VIDEO_META = os.path.join(APPDIR, "intro_video.json")
+INTRO_GIF_URL = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/la-rama-que-ramifica/im%20bout%20to.gif"
+INTRO_MP3_URL = "https://raw.githubusercontent.com/Milo019166/python-stuff-s/refs/heads/la-rama-que-ramifica/im%20bout%20to.mp3"
+INTRO_GIF_PATH = os.path.join(APPDIR, "intro_video.gif")
+INTRO_MP3_PATH = os.path.join(APPDIR, "intro_audio.mp3")
+INTRO_META_PATH = os.path.join(APPDIR, "intro_media.json")
 VERSION = "1.0.0"
 dwmapi = ctypes.windll.dwmapi
 user32 = ctypes.windll.user32
@@ -194,31 +196,53 @@ def short_path(path):
     return buf.value if n else path
 
 
-def install_intro_video(force=False):
-    url_hash = hashlib.sha256(INTRO_VIDEO_URL.encode("utf-8")).hexdigest()
+def install_intro_assets(force=False):
+    sig = hashlib.sha256((INTRO_GIF_URL + "|" + INTRO_MP3_URL).encode("utf-8")).hexdigest()
+    gif_ok = os.path.exists(INTRO_GIF_PATH) and os.path.getsize(INTRO_GIF_PATH) > 0
+    mp3_ok = os.path.exists(INTRO_MP3_PATH) and os.path.getsize(INTRO_MP3_PATH) > 0
     try:
-        if (not force and os.path.exists(INTRO_VIDEO_PATH)
-                and os.path.getsize(INTRO_VIDEO_PATH) > 0 and os.path.exists(INTRO_VIDEO_META)):
-            with open(INTRO_VIDEO_META, encoding="utf-8") as f:
-                if json.load(f).get("url_hash") == url_hash:
-                    return INTRO_VIDEO_PATH
+        if not force and gif_ok and mp3_ok and os.path.exists(INTRO_META_PATH):
+            with open(INTRO_META_PATH, encoding="utf-8") as f:
+                if json.load(f).get("sig") == sig:
+                    return INTRO_GIF_PATH, INTRO_MP3_PATH
+                gif_ok = mp3_ok = False
     except Exception:
         pass
-    try:
-        os.makedirs(APPDIR, exist_ok=True)
-        req = urllib.request.Request(INTRO_VIDEO_URL, headers={"User-Agent": "QuestRunner"})
-        data = urllib.request.urlopen(req, timeout=25).read()
-        if len(data) < 1024:
-            return INTRO_VIDEO_PATH if os.path.exists(INTRO_VIDEO_PATH) else None
-        tmp = INTRO_VIDEO_PATH + ".tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, INTRO_VIDEO_PATH)
-        with open(INTRO_VIDEO_META, "w", encoding="utf-8") as f:
-            json.dump({"url_hash": url_hash, "installed_at": int(time.time())}, f)
-        return INTRO_VIDEO_PATH
-    except Exception:
-        return INTRO_VIDEO_PATH if os.path.exists(INTRO_VIDEO_PATH) else None
+
+    os.makedirs(APPDIR, exist_ok=True)
+    for url, path, current_ok in (
+        (INTRO_GIF_URL, INTRO_GIF_PATH, gif_ok),
+        (INTRO_MP3_URL, INTRO_MP3_PATH, mp3_ok),
+    ):
+        if not force and current_ok:
+            continue
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "QuestRunner"})
+            data = urllib.request.urlopen(req, timeout=25).read()
+            name = os.path.basename(path).lower()
+            valid_asset = (
+                len(data) >= 256 and data[:6] in (b"GIF87a", b"GIF89a")
+                if name.endswith(".gif") else
+                len(data) >= 256 and (data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0))
+            )
+            if not valid_asset:
+                raise ValueError("downloaded intro asset looks invalid")
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    gif_ok = os.path.exists(INTRO_GIF_PATH) and os.path.getsize(INTRO_GIF_PATH) > 0
+    mp3_ok = os.path.exists(INTRO_MP3_PATH) and os.path.getsize(INTRO_MP3_PATH) > 0
+    if gif_ok and mp3_ok:
+        try:
+            with open(INTRO_META_PATH, "w", encoding="utf-8") as f:
+                json.dump({"sig": sig, "installed_at": int(time.time())}, f)
+        except OSError:
+            pass
+    return (INTRO_GIF_PATH if gif_ok else None), (INTRO_MP3_PATH if mp3_ok else None)
 
 
 def _fit_box(src_w, src_h, dst_w, dst_h):
@@ -230,50 +254,13 @@ def _fit_box(src_w, src_h, dst_w, dst_h):
     return nw, nh, (dst_w - nw) // 2, (dst_h - nh) // 2
 
 
-def _stream_frames_cv2(video_path, frame_q, stop_evt):
-    cv2 = importlib.import_module("cv2")
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError("cv2 could not open video")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    delay = max(0.015, min(0.1, 1.0 / fps))
-    try:
-        while not stop_evt.is_set():
-            ok, frame = cap.read()
-            if not ok:
-                break
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            h, w, _ = rgb.shape
-            frame_q.put((w, h, rgb.tobytes(), delay))
-    finally:
-        cap.release()
-        frame_q.put(None)
-
-
-def _stream_frames_imageio(video_path, frame_q, stop_evt):
-    imageio = importlib.import_module("imageio")
-    reader = imageio.get_reader(video_path)
-    meta = reader.get_meta_data() if hasattr(reader, "get_meta_data") else {}
-    fps = meta.get("fps") or 30.0
-    delay = max(0.015, min(0.1, 1.0 / fps))
-    try:
-        for frame in reader:
-            if stop_evt.is_set():
-                break
-            h, w = frame.shape[0], frame.shape[1]
-            frame_q.put((w, h, frame.tobytes(), delay))
-    finally:
-        reader.close()
-        frame_q.put(None)
-
-
 def play_intro_video(root, on_done):
     if not CFG.get("intro_video", True):
         on_done()
         return
 
-    video_path = install_intro_video(force=False)
-    if not video_path or not os.path.exists(video_path):
+    gif_path, mp3_path = install_intro_assets(force=False)
+    if not gif_path and not mp3_path:
         on_done()
         return
 
@@ -297,24 +284,23 @@ def play_intro_video(root, on_done):
 
     bar = tk.Frame(win, bg="#141414", height=36)
     bar.pack(fill="x")
-    status_lbl = tk.Label(bar, text="qRunner intro", bg="#141414", fg="#aaaaaa", font=("Segoe UI", 9), padx=10)
-    status_lbl.pack(side="left")
+    tk.Label(bar, text="qRunner intro", bg="#141414", fg="#aaaaaa",
+             font=("Segoe UI", 9), padx=10).pack(side="left")
 
     finished = [False]
-    stop_evt = threading.Event()
-    frame_q = queue.Queue(maxsize=4)
+    audio_active = [False]
+    frames = []
     holder = {"photo": None}
 
     mci_alias = f"qr_intro_{os.getpid()}_{int(time.time() * 1000)}"
     mci = ctypes.windll.winmm.mciSendStringW
     mci.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
     mci.restype = ctypes.c_int
-    mci_active = [False]
 
-    def stop_mci():
-        if not mci_active[0]:
+    def stop_audio():
+        if not audio_active[0]:
             return
-        mci_active[0] = False
+        audio_active[0] = False
         try:
             mci(f"stop {mci_alias}", None, 0, None)
             mci(f"close {mci_alias}", None, 0, None)
@@ -333,8 +319,7 @@ def play_intro_video(root, on_done):
         if step + 1 < steps:
             root.after(28, lambda: fade_into_app(step + 1))
         else:
-            stop_evt.set()
-            stop_mci()
+            stop_audio()
             try:
                 win.destroy()
             except tk.TclError:
@@ -346,115 +331,78 @@ def play_intro_video(root, on_done):
         if finished[0]:
             return
         finished[0] = True
-        stop_evt.set()
         fade_into_app(0)
-
-    def open_external():
-        try:
-            os.startfile(video_path)
-        except Exception:
-            pass
-        finish_intro()
 
     tk.Button(bar, text="Skip", command=finish_intro, bg="#262626", fg="#ffffff",
               relief="flat", padx=10, pady=3, font=("Segoe UI", 9)).pack(side="right", padx=8, pady=4)
-    ext_btn = tk.Button(bar, text="Play external", command=open_external, bg="#262626", fg="#cccccc",
-                        relief="flat", padx=10, pady=3, font=("Segoe UI", 9))
 
-    def pump_frames():
+    if mp3_path and os.path.exists(mp3_path):
+        safe_mp3 = short_path(mp3_path)
+        if mci(f'open "{safe_mp3}" type mpegvideo alias {mci_alias}', None, 0, None) == 0:
+            if mci(f"play {mci_alias}", None, 0, None) == 0:
+                audio_active[0] = True
+            else:
+                mci(f"close {mci_alias}", None, 0, None)
+
+    if gif_path and os.path.exists(gif_path):
+        try:
+            if importlib.util.find_spec("PIL") is not None:
+                from PIL import Image, ImageTk, ImageSequence
+                im = Image.open(gif_path)
+                for frame in ImageSequence.Iterator(im):
+                    rgba = frame.convert("RGBA")
+                    scale = min(w / max(1, rgba.width), stage_h / max(1, rgba.height))
+                    size = (max(1, int(rgba.width * scale)), max(1, int(rgba.height * scale)))
+                    if rgba.size != size:
+                        rgba = rgba.resize(size, Image.Resampling.LANCZOS)
+                    delay = max(20, int(frame.info.get("duration", im.info.get("duration", 80)) or 80))
+                    frames.append((ImageTk.PhotoImage(rgba), delay))
+        except Exception:
+            frames = []
+
+        if not frames:
+            idx = 0
+            while True:
+                try:
+                    photo = tk.PhotoImage(file=gif_path, format=f"gif -index {idx}")
+                    frames.append((photo, 80))
+                    idx += 1
+                except tk.TclError:
+                    break
+
+    state = {"idx": 0, "loops": 0}
+
+    def audio_stopped():
+        if not audio_active[0]:
+            return True
+        buf = ctypes.create_unicode_buffer(64)
+        if mci(f"status {mci_alias} mode", buf, 64, None) == 0:
+            return buf.value.strip().lower() in ("stopped", "")
+        return True
+
+    def step_gif():
         if finished[0]:
             return
-        try:
-            item = frame_q.get_nowait()
-        except queue.Empty:
-            win.after(20, pump_frames)
+        if not frames:
+            if audio_stopped():
+                finish_intro()
+                return
+            win.after(100, step_gif)
             return
-        if item is None:
-            finish_intro()
-            return
-        fw, fh, raw_rgb, delay = item
-        nw, nh, _, _ = _fit_box(fw, fh, w, stage_h)
-        try:
-            from PIL import Image, ImageTk
-            im = Image.frombytes("RGB", (fw, fh), raw_rgb)
-            if (nw, nh) != (fw, fh):
-                im = im.resize((nw, nh), Image.BILINEAR)
-            photo = ImageTk.PhotoImage(im)
-        except Exception:
-            photo = tk.PhotoImage(width=nw, height=nh)
+
+        photo, delay = frames[state["idx"]]
         holder["photo"] = photo
         canvas.itemconfigure(img_id, image=photo)
-        win.after(int(delay * 1000), pump_frames)
-
-    def start_decoder(fn):
-        def runner():
-            try:
-                fn(video_path, frame_q, stop_evt)
-            except Exception:
-                frame_q.put(("__ERR__",))
-        threading.Thread(target=runner, daemon=True).start()
-
-        def watch_first():
-            if finished[0]:
+        state["idx"] += 1
+        if state["idx"] >= len(frames):
+            state["idx"] = 0
+            state["loops"] += 1
+            if audio_stopped() or (not audio_active[0] and state["loops"] >= 1):
+                win.after(delay, finish_intro)
                 return
-            try:
-                peek = frame_q.queue[0] if frame_q.queue else None
-            except Exception:
-                peek = None
-            if peek and peek[0] == "__ERR__":
-                frame_q.get_nowait()
-                try_mci_or_fallback()
-                return
-            if not frame_q.empty():
-                pump_frames()
-                return
-            win.after(50, watch_first)
+        win.after(delay, step_gif)
 
-        win.after(50, watch_first)
-
-    def try_mci_or_fallback():
-        win.update_idletasks()
-        hwnd = canvas.winfo_id()
-        safe_path = short_path(video_path)
-        if mci(f'open "{safe_path}" type mpegvideo alias {mci_alias}', None, 0, None) == 0:
-            mci_active[0] = True
-            mci(f"window {mci_alias} handle {hwnd}", None, 0, None)
-            mci(f"put {mci_alias} destination at 0 0 {w} {stage_h}", None, 0, None)
-            if mci(f"play {mci_alias}", None, 0, None) == 0:
-                buf = ctypes.create_unicode_buffer(64)
-                t0 = time.time()
-
-                def watch_mci():
-                    if finished[0]:
-                        return
-                    status = ""
-                    if mci(f"status {mci_alias} mode", buf, 64, None) == 0:
-                        status = buf.value.strip().lower()
-                    if (status in ("stopped", "") and (time.time() - t0) > 0.4) or (time.time() - t0) > 60:
-                        finish_intro()
-                        return
-                    win.after(120, watch_mci)
-
-                win.after(250, watch_mci)
-                return
-            stop_mci()
-
-        status_lbl.configure(text="MP4 decoder missing — installed in AppData")
-        canvas.create_text(
-            w // 2, stage_h // 2,
-            text="Install opencv-python or imageio[ffmpeg] for embedded MP4 playback,\nor click Play external.",
-            fill="#cccccc", font=("Segoe UI", 10), justify="center",
-        )
-        ext_btn.pack(side="right", padx=(0, 4), pady=4)
-        win.after(2200, finish_intro)
-
-    has_pil = importlib.util.find_spec("PIL") is not None
-    if has_pil and importlib.util.find_spec("cv2") is not None:
-        start_decoder(_stream_frames_cv2)
-    elif has_pil and importlib.util.find_spec("imageio") is not None:
-        start_decoder(_stream_frames_imageio)
-    else:
-        try_mci_or_fallback()
+    step_gif()
 
 
 SCAN_JS = r"""(() => { try {
@@ -1448,17 +1396,18 @@ class App:
         tk.Button(theme_actions, text="Delete", command=delete_theme, bg=T.btn, fg=T.fg, relief="flat", padx=7).pack(side="left", padx=(6, 0))
 
         def reinstall_intro():
-            self.log("Reinstalling intro_video.mp4 into AppData...", "dim")
+            self.log("Reinstalling intro GIF and audio into AppData...", "dim")
             def work():
-                path = install_intro_video(force=True)
+                gif_path, mp3_path = install_intro_assets(force=True)
+                ok = bool(gif_path and mp3_path)
                 self.root.after(0, lambda: self.log(
-                    f"Intro video {'installed to ' + path if path else 'download failed.'}",
-                    "ok" if path else "err"
+                    "Intro GIF and audio installed." if ok else "Intro media download incomplete.",
+                    "ok" if ok else "err"
                 ))
             threading.Thread(target=work, daemon=True).start()
 
         intro_row = tk.Frame(d, bg=T.bg)
-        tk.Checkbutton(intro_row, text="Play intro video on startup", variable=v["intro_video"], bg=T.bg, fg=T.fg,
+        tk.Checkbutton(intro_row, text="Play intro on startup", variable=v["intro_video"], bg=T.bg, fg=T.fg,
                        selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
                        bd=0, highlightthickness=0).pack(side="left")
         tk.Button(intro_row, text="Reinstall", command=reinstall_intro, bg=T.btn, fg=T.fg, relief="flat", padx=6).pack(side="left", padx=(8, 0))
