@@ -11,6 +11,7 @@ except ImportError:
 HERE = os.path.dirname(os.path.abspath(__file__))
 APPDIR = os.path.join(os.environ.get("APPDATA", "."), "QuestRunner")
 CFG_PATH = os.path.join(APPDIR, "config.json")
+THEMES_PATH = os.path.join(APPDIR, "themes.json")
 LOG_PATH = os.path.join(APPDIR, "error.log")
 JS_PATH = os.path.join(HERE, "quests.js")
 ICON_PATH = os.path.join(HERE, "icon.ico")
@@ -58,14 +59,14 @@ def ensure_deps():
             sys.exit(1)
 
 
-PRESETS = {
+BUILTIN_PRESETS = {
     "Dark": dict(bg="#202020", fg="#ffffff", accent="#5865f2"),
     "Light": dict(bg="#f3f3f3", fg="#1a1a1a", accent="#5865f2"),
     "Midnight": dict(bg="#0d1117", fg="#e6edf3", accent="#58a6ff"),
     "Purple": dict(bg="#1e1b2e", fg="#ffffff", accent="#a78bfa"),
     "Forest": dict(bg="#0f1a14", fg="#e8fff0", accent="#2ecc71"),
-    "Custom": dict(bg="#202020", fg="#ffffff", accent="#5865f2"),
 }
+SAVED_THEMES = {}
 BROWSER_TASKS = ("WATCH_VIDEO", "WATCH_VIDEO_ON_MOBILE", "PLAY_ACTIVITY")
 VARIANTS = {"Discord": "Discord", "Canary": "DiscordCanary", "PTB": "DiscordPTB"}
 CFG_DEFAULT = dict(
@@ -91,6 +92,40 @@ T = SimpleNamespace()
 
 def is_hex_color(val):
     return isinstance(val, str) and bool(re.fullmatch(r"#[0-9a-fA-F]{6}", val.strip()))
+
+
+def load_themes():
+    SAVED_THEMES.clear()
+    try:
+        with open(THEMES_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for name, pal in data.items():
+                if isinstance(name, str) and name.strip() and name not in BUILTIN_PRESETS and name != "Custom" and isinstance(pal, dict):
+                    bg, fg, ac = pal.get("bg"), pal.get("fg"), pal.get("accent")
+                    if all(is_hex_color(c) for c in (bg, fg, ac)):
+                        SAVED_THEMES[name.strip()] = dict(bg=bg.lower(), fg=fg.lower(), accent=ac.lower())
+    except Exception:
+        pass
+
+
+def save_themes():
+    try:
+        os.makedirs(APPDIR, exist_ok=True)
+        with open(THEMES_PATH, "w", encoding="utf-8") as f:
+            json.dump(SAVED_THEMES, f, indent=2)
+    except Exception:
+        pass
+
+
+def all_presets():
+    merged = dict(BUILTIN_PRESETS)
+    merged.update(SAVED_THEMES)
+    return merged
+
+
+def theme_choices():
+    return list(BUILTIN_PRESETS) + sorted(SAVED_THEMES) + ["Custom"]
 
 
 def load_cfg():
@@ -122,13 +157,17 @@ def mix(a, b, t):
 
 
 def apply_theme():
-    theme_name = CFG["theme"] if CFG["theme"] in PRESETS else "Dark"
+    presets = all_presets()
+    theme_name = CFG["theme"]
     if theme_name == "Custom":
         bg = CFG["custom_bg"] if is_hex_color(CFG["custom_bg"]) else "#202020"
         fg = CFG["custom_fg"] if is_hex_color(CFG["custom_fg"]) else "#ffffff"
         ac = CFG["custom_accent"] if is_hex_color(CFG["custom_accent"]) else "#5865f2"
+    elif theme_name in presets:
+        base = presets[theme_name]
+        bg, fg, ac = base["bg"], base["fg"], base["accent"]
     else:
-        base = PRESETS[theme_name]
+        base = BUILTIN_PRESETS["Dark"]
         bg, fg, ac = base["bg"], base["fg"], base["accent"]
     T.bg, T.fg, T.accent = bg, fg, ac
     T.bg2 = mix(bg, fg, 0.06)
@@ -338,7 +377,7 @@ Nothing found: accept the quest in Discord first, then click Scan quests.
 Discord Phoenix, the new client, is not supported. Use the classic client.
 
 ## Settings
-View > Settings: presets, custom colors, font, queue height, Discord version (Auto picks the one you have installed) and the debug port.
+View > Settings: built-in presets, saved custom themes (themes.json), font, queue height, Discord version (Auto picks the one you have installed) and the debug port.
 
 ## Notice
 This tool automates Discord quests, which Discord's Terms of Service do not allow. Your account could be limited or banned. Use it at your own risk.
@@ -1065,8 +1104,75 @@ class App:
             tk.Button(row, text="Pick", command=pick, bg=T.btn, fg=T.fg, relief="flat", padx=6).pack(side="left")
             return row
 
+        theme_row = tk.Frame(d, bg=T.bg)
+        theme_combo = ttk.Combobox(theme_row, textvariable=v["theme"], values=theme_choices(), state="readonly", width=15)
+        theme_combo.pack(side="left")
+        theme_name_var = tk.StringVar(value=CFG["theme"] if CFG["theme"] in SAVED_THEMES else "")
+        theme_name_ent = tk.Entry(theme_row, textvariable=theme_name_var, width=12, bg=T.entry, fg=T.fg,
+                                  insertbackground=T.fg, relief="flat")
+        theme_name_ent.pack(side="left", padx=(6, 0))
+
+        def on_theme_select(*_):
+            sel = v["theme"].get()
+            pal = all_presets().get(sel)
+            if pal:
+                v["custom_bg"].set(pal["bg"])
+                v["custom_fg"].set(pal["fg"])
+                v["custom_accent"].set(pal["accent"])
+            if sel in SAVED_THEMES:
+                theme_name_var.set(sel)
+
+        theme_combo.bind("<<ComboboxSelected>>", on_theme_select)
+
+        def save_theme_as():
+            name = theme_name_var.get().strip()
+            if not name:
+                messagebox.showerror("Themes", "Enter a theme name.", parent=d)
+                return
+            if name in BUILTIN_PRESETS or name == "Custom":
+                messagebox.showerror("Themes", "That name is reserved.", parent=d)
+                return
+            c_bg = v["custom_bg"].get().strip().lower()
+            c_fg = v["custom_fg"].get().strip().lower()
+            c_ac = v["custom_accent"].get().strip().lower()
+            if not all(is_hex_color(c) for c in (c_bg, c_fg, c_ac)):
+                messagebox.showerror("Themes", "Colors must be #RRGGBB hex codes.", parent=d)
+                return
+            SAVED_THEMES[name] = dict(bg=c_bg, fg=c_fg, accent=c_ac)
+            save_themes()
+            theme_combo.configure(values=theme_choices())
+            v["theme"].set(name)
+            CFG["theme"] = name
+            CFG["custom_bg"], CFG["custom_fg"], CFG["custom_accent"] = c_bg, c_fg, c_ac
+            apply_theme()
+            save_cfg()
+            self.rebuild()
+            d.destroy()
+            self.open_settings()
+
+        def delete_theme():
+            name = v["theme"].get()
+            if name not in SAVED_THEMES:
+                messagebox.showinfo("Themes", "Select a saved custom theme to delete.", parent=d)
+                return
+            if not messagebox.askyesno("Delete theme", f'Delete "{name}"?', parent=d):
+                return
+            del SAVED_THEMES[name]
+            save_themes()
+            CFG["theme"] = "Dark"
+            apply_theme()
+            save_cfg()
+            self.rebuild()
+            d.destroy()
+            self.open_settings()
+
+        theme_actions = tk.Frame(d, bg=T.bg)
+        tk.Button(theme_actions, text="Save as", command=save_theme_as, bg=T.btn, fg=T.fg, relief="flat", padx=7).pack(side="left")
+        tk.Button(theme_actions, text="Delete", command=delete_theme, bg=T.btn, fg=T.fg, relief="flat", padx=7).pack(side="left", padx=(6, 0))
+
         rows = [
-            ("Theme", ttk.Combobox(d, textvariable=v["theme"], values=list(PRESETS), state="readonly", width=18)),
+            ("Theme", theme_row),
+            ("Theme actions", theme_actions),
             ("Custom BG", make_color_row("custom_bg")),
             ("Custom FG", make_color_row("custom_fg")),
             ("Accent", make_color_row("custom_accent")),
@@ -1102,9 +1208,9 @@ class App:
                        bd=0, highlightthickness=0).grid(row=chk_row + 1, column=0, columnspan=2, sticky="w", **pad)
 
         def apply():
-            c_bg = v["custom_bg"].get().strip()
-            c_fg = v["custom_fg"].get().strip()
-            c_ac = v["custom_accent"].get().strip()
+            c_bg = v["custom_bg"].get().strip().lower()
+            c_fg = v["custom_fg"].get().strip().lower()
+            c_ac = v["custom_accent"].get().strip().lower()
             if not all(is_hex_color(c) for c in (c_bg, c_fg, c_ac)):
                 messagebox.showerror("Settings", "Custom colors must be #RRGGBB hex codes.", parent=d)
                 return
@@ -1154,6 +1260,7 @@ class App:
 if __name__ == "__main__":
     try:
         ensure_deps()
+        load_themes()
         load_cfg()
         apply_theme()
         try:
