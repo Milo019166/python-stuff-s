@@ -21,9 +21,12 @@ INTRO_VIDEO_META = os.path.join(APPDIR, "intro_video.json")
 VERSION = "1.0.0"
 dwmapi = ctypes.windll.dwmapi
 user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 dwmapi.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
 user32.GetParent.argtypes = [ctypes.c_void_p]
 user32.GetParent.restype = ctypes.c_void_p
+kernel32.GetShortPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+kernel32.GetShortPathNameW.restype = ctypes.c_uint
 _shown = [False]
 
 
@@ -185,10 +188,17 @@ def apply_theme():
     T.ok, T.err, T.warn = "#4ec97b", "#ff5555", "#ffaa33"
 
 
-def ensure_intro_video():
+def short_path(path):
+    buf = ctypes.create_unicode_buffer(32768)
+    n = kernel32.GetShortPathNameW(path, buf, len(buf))
+    return buf.value if n else path
+
+
+def install_intro_video(force=False):
     url_hash = hashlib.sha256(INTRO_VIDEO_URL.encode("utf-8")).hexdigest()
     try:
-        if os.path.exists(INTRO_VIDEO_PATH) and os.path.getsize(INTRO_VIDEO_PATH) > 0 and os.path.exists(INTRO_VIDEO_META):
+        if (not force and os.path.exists(INTRO_VIDEO_PATH)
+                and os.path.getsize(INTRO_VIDEO_PATH) > 0 and os.path.exists(INTRO_VIDEO_META)):
             with open(INTRO_VIDEO_META, encoding="utf-8") as f:
                 if json.load(f).get("url_hash") == url_hash:
                     return INTRO_VIDEO_PATH
@@ -205,7 +215,7 @@ def ensure_intro_video():
             f.write(data)
         os.replace(tmp, INTRO_VIDEO_PATH)
         with open(INTRO_VIDEO_META, "w", encoding="utf-8") as f:
-            json.dump({"url_hash": url_hash}, f)
+            json.dump({"url_hash": url_hash, "installed_at": int(time.time())}, f)
         return INTRO_VIDEO_PATH
     except Exception:
         return INTRO_VIDEO_PATH if os.path.exists(INTRO_VIDEO_PATH) else None
@@ -216,7 +226,7 @@ def play_intro_video(root, on_done):
         on_done()
         return
 
-    video_path = ensure_intro_video()
+    video_path = install_intro_video(force=False)
     if not video_path or not os.path.exists(video_path):
         on_done()
         return
@@ -241,7 +251,8 @@ def play_intro_video(root, on_done):
 
     bar = tk.Frame(win, bg="#141414", height=36)
     bar.pack(fill="x")
-    tk.Label(bar, text="qRunner intro", bg="#141414", fg="#aaaaaa", font=("Segoe UI", 9), padx=10).pack(side="left")
+    status_lbl = tk.Label(bar, text="qRunner intro", bg="#141414", fg="#aaaaaa", font=("Segoe UI", 9), padx=10)
+    status_lbl.pack(side="left")
 
     finished = [False]
     mci_alias = f"qr_intro_{os.getpid()}_{int(time.time() * 1000)}"
@@ -282,18 +293,29 @@ def play_intro_video(root, on_done):
         finished[0] = True
         fade_into_app(0)
 
+    def open_external():
+        try:
+            os.startfile(video_path)
+        except Exception:
+            pass
+        finish_intro()
+
     tk.Button(bar, text="Skip", command=finish_intro, bg="#262626", fg="#ffffff",
               relief="flat", padx=10, pady=3, font=("Segoe UI", 9)).pack(side="right", padx=8, pady=4)
+    ext_btn = tk.Button(bar, text="Play external", command=open_external, bg="#262626", fg="#cccccc",
+                        relief="flat", padx=10, pady=3, font=("Segoe UI", 9))
 
     win.update_idletasks()
     hwnd = stage.winfo_id()
-    rc = mci(f'open "{video_path}" type mpegvideo alias {mci_alias}', None, 0, None)
+    safe_path = short_path(video_path)
+    rc = mci(f'open "{safe_path}" type mpegvideo alias {mci_alias}', None, 0, None)
     if rc != 0:
         stop_mci()
-        win.destroy()
-        root.deiconify()
-        root.attributes("-alpha", 1.0)
-        on_done()
+        status_lbl.configure(text="Embedded MP4 codec unavailable — installed in AppData")
+        tk.Label(stage, text="Could not decode intro_video.mp4 inside Tkinter.",
+                 bg="#000000", fg="#cccccc", font=("Segoe UI", 10)).pack(expand=True)
+        ext_btn.pack(side="right", padx=(0, 4), pady=4)
+        win.after(1800, finish_intro)
         return
 
     mci(f"window {mci_alias} handle {hwnd}", None, 0, None)
@@ -301,10 +323,11 @@ def play_intro_video(root, on_done):
     rc_play = mci(f"play {mci_alias}", None, 0, None)
     if rc_play != 0:
         stop_mci()
-        win.destroy()
-        root.deiconify()
-        root.attributes("-alpha", 1.0)
-        on_done()
+        status_lbl.configure(text="Embedded MP4 playback failed — installed in AppData")
+        tk.Label(stage, text="Could not start intro_video.mp4 playback.",
+                 bg="#000000", fg="#cccccc", font=("Segoe UI", 10)).pack(expand=True)
+        ext_btn.pack(side="right", padx=(0, 4), pady=4)
+        win.after(1800, finish_intro)
         return
 
     buf = ctypes.create_unicode_buffer(64)
@@ -523,7 +546,7 @@ Nothing found: accept the quest in Discord first, then click Scan quests.
 Discord Phoenix, the new client, is not supported. Use the classic client.
 
 ## Settings
-View > Settings: built-in presets, saved custom themes (themes.json), intro video toggle, font, queue height, Discord version (Auto picks the one you have installed) and the debug port.
+View > Settings: built-in presets, saved custom themes (themes.json), intro video toggle & reinstall, font, queue height, Discord version (Auto picks the one you have installed) and the debug port.
 
 ## Notice
 This tool automates Discord quests, which Discord's Terms of Service do not allow. Your account could be limited or banned. Use it at your own risk.
@@ -1317,6 +1340,23 @@ class App:
         tk.Button(theme_actions, text="Save as", command=save_theme_as, bg=T.btn, fg=T.fg, relief="flat", padx=7).pack(side="left")
         tk.Button(theme_actions, text="Delete", command=delete_theme, bg=T.btn, fg=T.fg, relief="flat", padx=7).pack(side="left", padx=(6, 0))
 
+        def reinstall_intro():
+            self.log("Reinstalling intro_video.mp4 into AppData...", "dim")
+            def work():
+                path = install_intro_video(force=True)
+                self.root.after(0, lambda: self.log(
+                    f"Intro video {'installed to ' + path if path else 'download failed.'}",
+                    "ok" if path else "err"
+                ))
+            threading.Thread(target=work, daemon=True).start()
+
+        intro_row = tk.Frame(d, bg=T.bg)
+        tk.Checkbutton(intro_row, text="Play intro video on startup", variable=v["intro_video"], bg=T.bg, fg=T.fg,
+                       selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
+                       bd=0, highlightthickness=0).pack(side="left")
+        tk.Button(intro_row, text="Reinstall", command=reinstall_intro, bg=T.btn, fg=T.fg, relief="flat", padx=6).pack(side="left", padx=(8, 0))
+        tk.Button(intro_row, text="AppData", command=self.open_cfg_dir, bg=T.btn, fg=T.fg, relief="flat", padx=6).pack(side="left", padx=(4, 0))
+
         rows = [
             ("Theme", theme_row),
             ("Theme actions", theme_actions),
@@ -1350,9 +1390,7 @@ class App:
         tk.Checkbutton(d, text="Auto-run accepted quests", variable=v["auto_run"], bg=T.bg, fg=T.fg,
                        selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
                        bd=0, highlightthickness=0).grid(row=chk_row, column=0, columnspan=2, sticky="w", **pad)
-        tk.Checkbutton(d, text="Play intro video on startup", variable=v["intro_video"], bg=T.bg, fg=T.fg,
-                       selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
-                       bd=0, highlightthickness=0).grid(row=chk_row + 1, column=0, columnspan=2, sticky="w", **pad)
+        intro_row.grid(row=chk_row + 1, column=0, columnspan=2, sticky="w", **pad)
         tk.Checkbutton(d, text="Always on top", variable=v["topmost"], bg=T.bg, fg=T.fg,
                        selectcolor=T.entry, activebackground=T.bg, activeforeground=T.fg,
                        bd=0, highlightthickness=0).grid(row=chk_row + 2, column=0, columnspan=2, sticky="w", **pad)
